@@ -9,7 +9,7 @@ include_all_dms = false
 # Google Gemini OpenAI-compatible endpoint (reads OPENAI_API_KEY from .env)
 base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
 api_key_env = "OPENAI_API_KEY"
-model = "gemini-3-flash-preview"
+model = "gemini-3.5-flash"
 
 [[projects]]
 id = "whatsrust"
@@ -18,7 +18,7 @@ workdir = "C:/Users/Ivens Joris/Documents/codes/whatsrust"
 description = "Pure Rust WhatsApp Web bridge, MCP server, and GPUI desktop triage interface."
 tags = ["Work", "Dev"]
 jids = ["557791229001@s.whatsapp.net", "5577991229001@s.whatsapp.net", "557791229001"]
-keywords = ["whatsrust", "gpui", "whatsapp", "bridge", "rust", "sqlite", "mcp", "whisper"]
+keywords = ["whatsrust", "gpui", "whatsapp", "bridge", "rust", "sqlite", "mcp", "whisper", "trilha", "trilheiros", "empresa", "progresso"]
 default_agent = "claude-cli"
 
 [[agents]]

@@ -118,7 +118,10 @@ pub struct AgentConfig {
 pub enum DaemonCommand {
     RefreshAll,
     FetchChatHistory(String),
-    RetriageChat(String),
+    RetriageChat {
+        jid: String,
+        extra_text: Option<String>,
+    },
     RunCliAgent {
         jid: String,
         agent_id: Option<String>,
@@ -136,12 +139,6 @@ pub enum DaemonCommand {
     },
     ToggleIncludeAllDms(bool),
     ReloadConfig,
-    SimulateInbound {
-        jid: String,
-        sender_name: String,
-        text: String,
-        tag: String,
-    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -290,7 +287,7 @@ fn handle_daemon_command(
     match cmd {
         DaemonCommand::RefreshAll => refresh_all(base_url, token, shared),
         DaemonCommand::FetchChatHistory(jid) => {
-            let url = format!("{}/api/history?jid={}&limit=20", base_url, jid);
+            let url = format!("{}/api/history?jid={}&limit=25&triage=true", base_url, jid);
             if let Ok(val) = http_get_json(&url, token) {
                 if let Ok(mut msgs) =
                     serde_json::from_value::<Vec<InboundRow>>(val["messages"].clone())
@@ -303,14 +300,27 @@ fn handle_daemon_command(
                 }
             }
         }
-        DaemonCommand::RetriageChat(jid) => {
-            set_banner(shared, &format!("Re-summarizing {jid} with AI..."));
+        DaemonCommand::RetriageChat { jid, extra_text } => {
+            set_banner(shared, &format!("Re-summarizing {jid} with Gemini AI..."));
             let url = format!("{}/api/triage/retriage", base_url);
-            match http_post_json(&url, token, &serde_json::json!({ "jid": jid })) {
+            let payload = serde_json::json!({ "jid": jid, "text": extra_text });
+            match http_post_json(&url, token, &payload) {
                 Ok(val) => {
                     if let Ok(row) = serde_json::from_value::<ChatTriageRow>(val["triage"].clone())
                     {
-                        upsert_triage_in_shared(shared, row, "AI Summary updated.");
+                        upsert_triage_in_shared(shared, row, "AI Summary & Project Routing recalculated!");
+                    }
+                    let h_url = format!("{}/api/history?jid={}&limit=25&triage=true", base_url, jid);
+                    if let Ok(h_val) = http_get_json(&h_url, token) {
+                        if let Ok(mut msgs) =
+                            serde_json::from_value::<Vec<InboundRow>>(h_val["messages"].clone())
+                        {
+                            msgs.reverse();
+                            let mut st = shared.lock();
+                            st.selected_chat_jid_for_history = Some(jid);
+                            st.selected_chat_messages = msgs;
+                            st.generation += 1;
+                        }
                     }
                 }
                 Err(e) => set_banner(shared, &format!("Retriage failed: {e}")),
@@ -395,28 +405,6 @@ fn handle_daemon_command(
                 }
             }
         }
-        DaemonCommand::SimulateInbound {
-            jid,
-            sender_name,
-            text,
-            tag,
-        } => {
-            set_banner(shared, "Simulating incoming tagged WhatsApp message...");
-            let url = format!("{}/api/triage/simulate", base_url);
-            let payload = serde_json::json!({
-                "jid": jid,
-                "sender_name": sender_name,
-                "text": text,
-                "tag": tag,
-            });
-            match http_post_json(&url, token, &payload) {
-                Ok(_) => {
-                    refresh_all(base_url, token, shared);
-                    set_banner(shared, "Simulated message triaged!");
-                }
-                Err(e) => set_banner(shared, &format!("Simulation failed: {e}")),
-            }
-        }
     }
 }
 
@@ -441,16 +429,89 @@ fn set_banner(shared: &Arc<Mutex<SharedDaemonState>>, msg: &str) {
     st.generation += 1;
 }
 
+fn try_autostart_daemon() -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_SPAWN_SECS: AtomicU64 = AtomicU64::new(0);
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let prev = LAST_SPAWN_SECS.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) < 15 {
+        return false;
+    }
+    LAST_SPAWN_SECS.store(now, Ordering::Relaxed);
+
+    let bin_name = if cfg!(windows) { "whatsrust.exe" } else { "whatsrust" };
+    let mut candidates = Vec::new();
+    if let Ok(cur_exe) = std::env::current_exe() {
+        candidates.push(cur_exe.with_file_name(bin_name));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("target").join("debug").join(bin_name));
+        candidates.push(cwd.join("target").join("release").join(bin_name));
+        candidates.push(cwd.join(bin_name));
+    }
+
+    let Some(daemon_bin) = candidates.into_iter().find(|p| p.is_file()) else {
+        return false;
+    };
+
+    // Determine workspace directory containing whatsapp.db / triage.toml
+    let mut work_dir = std::env::current_dir().ok();
+    if let Some(parent) = daemon_bin.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+        if parent.join("triage.toml").is_file() || parent.join("whatsapp.db").is_file() {
+            work_dir = Some(parent.to_path_buf());
+        }
+    }
+
+    let mut cmd = std::process::Command::new(&daemon_bin);
+    if let Some(dir) = work_dir {
+        cmd.current_dir(dir);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        const DETACHED_PROCESS: u32 = 0x00000008;
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    }
+    cmd.spawn().is_ok()
+}
+
 fn refresh_all(base_url: &str, token: Option<&str>, shared: &Arc<Mutex<SharedDaemonState>>) {
     let status_url = format!("{}/api/status", base_url);
     let wa_state = match http_get_json(&status_url, token) {
         Ok(v) => v["state"].as_str().unwrap_or("Unknown").to_string(),
         Err(_) => {
-            let mut st = shared.lock();
-            st.daemon_connected = false;
-            st.wa_state = "Daemon Offline".into();
-            st.generation += 1;
-            return;
+            let spawned = try_autostart_daemon();
+            {
+                let mut st = shared.lock();
+                st.daemon_connected = false;
+                st.wa_state = if spawned {
+                    "Starting Daemon...".into()
+                } else {
+                    "Daemon Offline".into()
+                };
+                if spawned {
+                    st.status_banner = "Auto-starting whatsrust daemon in the background...".into();
+                }
+                st.generation += 1;
+            }
+            if spawned {
+                std::thread::sleep(Duration::from_secs(2));
+                if let Ok(v) = http_get_json(&status_url, token) {
+                    v["state"].as_str().unwrap_or("Connecting").to_string()
+                } else {
+                    return;
+                }
+            } else {
+                return;
+            }
         }
     };
 
@@ -471,7 +532,7 @@ fn refresh_all(base_url: &str, token: Option<&str>, shared: &Arc<Mutex<SharedDae
 
     let selected_jid = shared.lock().selected_chat_jid_for_history.clone();
     let messages = if let Some(ref jid) = selected_jid {
-        let h_url = format!("{}/api/history?jid={}&limit=20", base_url, jid);
+        let h_url = format!("{}/api/history?jid={}&limit=25&triage=true", base_url, jid);
         http_get_json(&h_url, token)
             .ok()
             .and_then(|v| serde_json::from_value::<Vec<InboundRow>>(v["messages"].clone()).ok())
@@ -558,7 +619,6 @@ struct WhatsRustTriageApp {
     active_editor: ActiveEditor,
     prompt_buffer: String,
     draft_buffer: String,
-    sim_counter: usize,
 }
 
 impl WhatsRustTriageApp {
@@ -581,7 +641,6 @@ impl WhatsRustTriageApp {
             active_editor: ActiveEditor::None,
             prompt_buffer: String::new(),
             draft_buffer: String::new(),
-            sim_counter: 0,
         }
     }
 
@@ -628,6 +687,10 @@ impl WhatsRustTriageApp {
     fn select_chat(&mut self, jid: &str) {
         self.selected_chat_jid = Some(jid.to_string());
         self.active_editor = ActiveEditor::None;
+        {
+            let mut st = self.shared.lock();
+            st.selected_chat_jid_for_history = Some(jid.to_string());
+        }
         if let Some(row) = self.triages.iter().find(|t| t.chat_jid == jid) {
             self.prompt_buffer = row.agent_prompt.clone().unwrap_or_default();
             self.draft_buffer = row.agent_draft.clone().unwrap_or_default();
@@ -636,6 +699,18 @@ impl WhatsRustTriageApp {
         let _ = self
             .cmd_tx
             .send(DaemonCommand::FetchChatHistory(jid.to_string()));
+    }
+
+    fn trigger_retriage(&mut self, jid: &str, extra_text: Option<String>) {
+        self.select_chat(jid);
+        self.status_banner = format!("Recalculating AI Resume & Project Routing for {jid}...");
+        if let Some(row) = self.triages.iter_mut().find(|t| t.chat_jid == jid) {
+            row.agent_status = "triaging".into();
+        }
+        let _ = self.cmd_tx.send(DaemonCommand::RetriageChat {
+            jid: jid.to_string(),
+            extra_text,
+        });
     }
 
     fn handle_keystroke(&mut self, ks: &Keystroke) -> bool {
@@ -761,6 +836,7 @@ impl Render for WhatsRustTriageApp {
                     .flex()
                     .flex_row()
                     .flex_1()
+                    .min_h_0()
                     .w_full()
                     .overflow_hidden()
                     .child(self.render_left_sidebar(cx))
@@ -833,47 +909,30 @@ impl WhatsRustTriageApp {
                     .gap_2()
                     .child(
                         div()
-                            .id("btn-simulate")
+                            .id("btn-header-resume")
                             .px_3()
                             .py_1()
                             .rounded_md()
-                            .bg(rgb(0x4f46e5))
-                            .hover(|s| s.bg(rgb(0x6366f1)).cursor_pointer())
+                            .bg(rgb(0x0284c7))
+                            .hover(|s| s.bg(rgb(0x0369a1)).cursor_pointer())
+                            .font_weight(gpui::FontWeight::BOLD)
                             .text_xs()
-                            .child("+ Simulate Tagged Msg")
+                            .child("↻ Resume / Recalculate AI")
                             .on_mouse_up(
                                 MouseButton::Left,
                                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                                    let samples = [
-                                        (
-                                            "5511988881111@s.whatsapp.net",
-                                            "Lucas (Tech Lead)",
-                                            "Work",
-                                            "Hey! In whatsrust, does the new GPUI interface support reading WhatsApp Business chat labels and spawning our Claude CLI agent?",
-                                        ),
-                                        (
-                                            "5511977772222@s.whatsapp.net",
-                                            "Marina (Product)",
-                                            "Urgent",
-                                            "We just received a voice note from the client about the bridge reconnection metrics. Can the agent check how reconnect_count works?",
-                                        ),
-                                        (
-                                            "5511966663333@s.whatsapp.net",
-                                            "Carlos (DevOps)",
-                                            "Work",
-                                            "Quick question on whatsrust SQLite WAL mode: where is inbound_messages stored and how do we run a backup?",
-                                        ),
-                                    ];
-                                    let (jid, sender, tag, text) =
-                                        samples[this.sim_counter % samples.len()];
-                                    this.sim_counter += 1;
-                                    this.selected_chat_jid = Some(jid.to_string());
-                                    let _ = this.cmd_tx.send(DaemonCommand::SimulateInbound {
-                                        jid: jid.into(),
-                                        sender_name: sender.into(),
-                                        text: text.into(),
-                                        tag: tag.into(),
-                                    });
+                                    let jid = this
+                                        .selected_chat_jid
+                                        .clone()
+                                        .or_else(|| {
+                                            this.filtered_triages()
+                                                .first()
+                                                .map(|r| r.chat_jid.clone())
+                                        })
+                                        .unwrap_or_else(|| {
+                                            "557791229001@s.whatsapp.net".to_string()
+                                        });
+                                    this.trigger_retriage(&jid, None);
                                     cx.notify();
                                 }),
                             ),
@@ -924,6 +983,7 @@ impl WhatsRustTriageApp {
             .id("left-sidebar")
             .w(px(250.0))
             .h_full()
+            .min_h_0()
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -1152,6 +1212,7 @@ impl WhatsRustTriageApp {
             .id("center-feed")
             .flex_1()
             .h_full()
+            .min_h_0()
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -1161,6 +1222,7 @@ impl WhatsRustTriageApp {
                 div()
                     .id("triage-cards-scroll")
                     .flex_1()
+                    .min_h_0()
                     .overflow_y_scroll()
                     .p_4()
                     .flex()
@@ -1185,11 +1247,12 @@ impl WhatsRustTriageApp {
                                 .border_1()
                                 .border_color(rgb(0x334155))
                                 .text_color(rgb(0x94a3b8))
-                                .child("No triaged messages match the current filter. Click '+ Simulate Tagged Msg' in the top bar or send a WhatsApp message to a tagged chat!"),
+                                .child("No triaged messages match the current filter. Click '↻ Resume / Recalculate AI' in the top bar or send a WhatsApp message to a configured chat!"),
                         )
                     })
                     .children(filtered.iter().enumerate().map(|(idx, item)| {
                         let jid = item.chat_jid.clone();
+                        let jid_btn = item.chat_jid.clone();
                         let is_selected = self.selected_chat_jid.as_deref() == Some(jid.as_str());
                         let status_hex = status_badge_color(&item.agent_status);
                         let conf_pct = (item.project_confidence * 100.0).round() as i32;
@@ -1213,7 +1276,7 @@ impl WhatsRustTriageApp {
                                 rgb(0x1f2937)
                             })
                             .hover(|s| s.border_color(rgb(0x475569)).cursor_pointer())
-                            // Row 1: Chat Name + Status Badge
+                            // Row 1: Chat Name + Resume Button + Status Badge
                             .child(
                                 div()
                                     .flex()
@@ -1241,13 +1304,46 @@ impl WhatsRustTriageApp {
                                     )
                                     .child(
                                         div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .bg(rgb(status_hex))
-                                            .text_xs()
-                                            .text_color(rgb(0xffffff))
-                                            .child(item.agent_status.clone()),
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "card-retriage-{idx}"
+                                                    )))
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(rgb(0x0284c7))
+                                                    .hover(|s| s.bg(rgb(0x0369a1)).cursor_pointer())
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(rgb(0xffffff))
+                                                    .child("↻ Resume / Recalculate")
+                                                    .on_mouse_up(
+                                                        MouseButton::Left,
+                                                        cx.listener(
+                                                            move |this, _: &MouseUpEvent, _, cx| {
+                                                                this.trigger_retriage(
+                                                                    &jid_btn, None,
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(rgb(status_hex))
+                                                    .text_xs()
+                                                    .text_color(rgb(0xffffff))
+                                                    .child(item.agent_status.clone()),
+                                            ),
                                     ),
                             )
                             // Row 2: WhatsApp Tags + Matched Project + Matched Agent badges
@@ -1315,11 +1411,19 @@ impl WhatsRustTriageApp {
                             )
                     })),
             )
-            // Bottom panel: Recent Messages in Selected Chat
-            .child(
+            // Bottom panel: Recent Messages in Selected Chat (including own-user messages)
+            .child({
+                let sel_jid_for_panel = selected_row
+                    .map(|r| r.chat_jid.clone())
+                    .or_else(|| self.selected_chat_jid.clone())
+                    .unwrap_or_else(|| "557791229001@s.whatsapp.net".to_string());
+                let sel_jid_paste = sel_jid_for_panel.clone();
+                let sel_jid_recalc = sel_jid_for_panel.clone();
+
                 div()
                     .id("chat-history-panel")
-                    .h(px(210.0))
+                    .flex_1()
+                    .min_h_0()
                     .w_full()
                     .overflow_y_scroll()
                     .p_3()
@@ -1328,29 +1432,134 @@ impl WhatsRustTriageApp {
                     .border_color(rgb(0x1f2937))
                     .flex()
                     .flex_col()
-                    .gap_1p5()
+                    .gap_2()
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgb(0x94a3b8))
-                            .child(match selected_row {
-                                Some(r) => {
-                                    format!("RECENT MESSAGES IN {} ({})", r.chat_name, r.chat_jid)
-                                }
-                                None => "RECENT MESSAGES (Select a chat above)".to_string(),
-                            }),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(0x38bdf8))
+                                    .child(match selected_row {
+                                        Some(r) => format!(
+                                            "RECENT MESSAGES IN {} ({}) — {} msgs",
+                                            r.chat_name,
+                                            r.chat_jid,
+                                            self.selected_chat_messages.len()
+                                        ),
+                                        None => "RECENT MESSAGES (Select a chat above)".to_string(),
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("btn-paste-msg-resume")
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(rgb(0x334155))
+                                            .hover(|s| s.bg(rgb(0x475569)).cursor_pointer())
+                                            .text_xs()
+                                            .child("+ Paste Msg & Resume")
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(
+                                                    move |this, _: &MouseUpEvent, _, cx| {
+                                                        let clip_txt = cx
+                                                            .read_from_clipboard()
+                                                            .and_then(|item| item.text())
+                                                            .filter(|s| !s.trim().is_empty());
+                                                        if let Some(txt) = clip_txt {
+                                                            this.trigger_retriage(
+                                                                &sel_jid_paste,
+                                                                Some(txt),
+                                                            );
+                                                        } else {
+                                                            this.status_banner =
+                                                                "Clipboard is empty — copy a message first, then click '+ Paste Msg & Resume'."
+                                                                    .into();
+                                                        }
+                                                        cx.notify();
+                                                    },
+                                                ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-panel-recalc")
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(rgb(0x0284c7))
+                                            .hover(|s| s.bg(rgb(0x0369a1)).cursor_pointer())
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(0xffffff))
+                                            .child("↻ Resume / Recalculate")
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(
+                                                    move |this, _: &MouseUpEvent, _, cx| {
+                                                        this.trigger_retriage(
+                                                            &sel_jid_recalc,
+                                                            None,
+                                                        );
+                                                        cx.notify();
+                                                    },
+                                                ),
+                                            ),
+                                    ),
+                            ),
                     )
                     .children(self.selected_chat_messages.iter().map(|m| {
                         let body = m.body_text.clone().unwrap_or_else(|| "[media]".into());
+                        let is_own_user = m.sender_jid.contains("557185045827")
+                            || m.sender_jid.eq_ignore_ascii_case("me");
+                        let sender_label = if is_own_user {
+                            "You (557185045827)".to_string()
+                        } else {
+                            m.sender_jid.clone()
+                        };
                         div()
-                            .p_1p5()
-                            .rounded_sm()
-                            .bg(rgb(0x1e293b))
+                            .p_2()
+                            .rounded_md()
+                            .bg(if is_own_user {
+                                rgb(0x064e3b)
+                            } else {
+                                rgb(0x1e293b)
+                            })
+                            .border_l_2()
+                            .border_color(if is_own_user {
+                                rgb(0x10b981)
+                            } else {
+                                rgb(0x64748b)
+                            })
                             .text_xs()
-                            .child(format!("[{}] {}: {}", m.content_kind, m.sender_jid, body))
-                    })),
-            )
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(if is_own_user {
+                                        rgb(0x6ee7b7)
+                                    } else {
+                                        rgb(0x93c5fd)
+                                    })
+                                    .child(format!("{} [{}]", sender_label, m.content_kind)),
+                            )
+                            .child(div().text_color(rgb(0xf8fafc)).child(body))
+                    }))
+            })
     }
 
     fn render_right_inspector(
@@ -1395,6 +1604,7 @@ impl WhatsRustTriageApp {
             .id("right-inspector")
             .w(px(390.0))
             .h_full()
+            .min_h_0()
             .overflow_y_scroll()
             .p_4()
             .bg(rgb(0x111827))
@@ -1671,15 +1881,16 @@ impl WhatsRustTriageApp {
                                     .py_1p5()
                                     .px_2p5()
                                     .rounded_md()
-                                    .bg(rgb(0x334155))
-                                    .hover(|s| s.bg(rgb(0x475569)).cursor_pointer())
-                                    .child("↻ Re-Triage")
+                                    .bg(rgb(0x0284c7))
+                                    .hover(|s| s.bg(rgb(0x0369a1)).cursor_pointer())
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .child("↻ Resume / Recalculate")
                                     .on_mouse_up(
                                         MouseButton::Left,
-                                        cx.listener(move |this, _: &MouseUpEvent, _, _| {
-                                            let _ = this
-                                                .cmd_tx
-                                                .send(DaemonCommand::RetriageChat(jid_re.clone()));
+                                        cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                                            this.trigger_retriage(&jid_re, None);
+                                            cx.notify();
                                         }),
                                     )
                             }),

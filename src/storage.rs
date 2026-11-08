@@ -1118,6 +1118,18 @@ impl Store {
         })
         .await
     }
+
+    /// Delete a chat triage record.
+    pub async fn delete_chat_triage(&self, chat_jid: &str) -> Result<bool> {
+        let jid = chat_jid.to_owned();
+        self.run(move |c| {
+            let n = c
+                .execute("DELETE FROM chat_triage WHERE chat_jid = ?1", params![jid])
+                .map_err(db_err)?;
+            Ok(n > 0)
+        })
+        .await
+    }
 }
 
 fn get_chat_labels_sync(conn: &Connection, chat_jid: &str) -> Result<Vec<LabelRow>> {

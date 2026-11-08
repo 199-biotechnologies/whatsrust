@@ -2504,8 +2504,16 @@ async fn handle_event(
             // Normalize DM chat JID: resolve @lid → @s.whatsapp.net so downstream
             // consumers (e.g. Habb) see a consistent identity for each contact.
             // Groups are never LID-based so only DMs need resolution.
+            // When `is_from_me` is true and a recipient is present, use `recipient_alt`
+            // (not `sender_alt`, which is our own phone number) so we don't overwrite
+            // the target chat JID with our own JID.
             let chat_jid_raw = info.source.chat.to_string();
-            let chat_jid = resolve_chat_jid(&chat_jid_raw, sender_alt, store).await;
+            let chat_alt = if info.source.is_from_me && info.source.recipient.is_some() {
+                info.source.recipient_alt.as_ref()
+            } else {
+                sender_alt
+            };
+            let chat_jid = resolve_chat_jid(&chat_jid_raw, chat_alt, store).await;
 
             // Allowlist filter: skip messages from numbers not on the list.
             // Check both the resolved sender AND the resolved chat JID phone,
@@ -2893,8 +2901,76 @@ async fn handle_event(
         }
         Event::JoinedGroup(lazy) => {
             if let Some(conv) = lazy.get() {
-                info!(group = %conv.id, "joined new group");
-                group_cache.lock().invalidate(&conv.id);
+                if conv.id.ends_with("@g.us") {
+                    info!(group = %conv.id, "joined new group");
+                    group_cache.lock().invalidate(&conv.id);
+                }
+                if !should_ignore_jid(&conv.id) {
+                    let st = store.clone();
+                    let et = event_tx.clone();
+                    let lazy_clone = lazy.clone();
+                    tokio::spawn(async move {
+                        if let Some(full_conv) = lazy_clone.get_with_messages() {
+                            let chat_jid = resolve_chat_jid(&full_conv.id, None, &st).await;
+                            let mut last_inbound: Option<WhatsAppInbound> = None;
+                            for hs_msg in full_conv.messages.iter().take(25) {
+                                let Some(ref web_msg) = hs_msg.message else { continue };
+                                let Some(ref raw_msg) = web_msg.message else { continue };
+                                let unwrapped_dsm = wacore::messages::unwrap_device_sent(raw_msg.clone());
+                                let inner = unwrap_to_inner(&unwrapped_dsm);
+                                let body_opt = inner
+                                    .conversation
+                                    .clone()
+                                    .or_else(|| inner.extended_text_message.as_ref().and_then(|e| e.text.clone()));
+                                let Some(body) = body_opt.filter(|s| !s.trim().is_empty()) else { continue };
+                                let msg_id = web_msg.key.id.clone().unwrap_or_default();
+                                if msg_id.is_empty() {
+                                    continue;
+                                }
+                                let is_from_me = web_msg.key.from_me.unwrap_or(false);
+                                let sender = if is_from_me {
+                                    "557185045827".to_string()
+                                } else {
+                                    web_msg
+                                        .key
+                                        .participant
+                                        .clone()
+                                        .unwrap_or_else(|| chat_jid.clone())
+                                };
+                                let ts = web_msg.message_timestamp.unwrap_or(0) as i64;
+                                if st
+                                    .insert_inbound(&chat_jid, &sender, &msg_id, "text", Some(&body), ts, None)
+                                    .await
+                                    .is_ok()
+                                {
+                                    last_inbound = Some(WhatsAppInbound {
+                                        sequence: ts as u64,
+                                        bridge_id: "default".into(),
+                                        jid: chat_jid.clone(),
+                                        id: msg_id,
+                                        content: InboundContent::Text {
+                                            body,
+                                            link_preview: None,
+                                        },
+                                        sender: sender.clone(),
+                                        sender_raw: sender,
+                                        push_name: web_msg.push_name.clone().unwrap_or_default(),
+                                        timestamp: ts,
+                                        reply_to: None,
+                                        is_from_me,
+                                        is_group: chat_jid.ends_with("@g.us"),
+                                        mentions: Vec::new(),
+                                        ephemeral_expiration: None,
+                                        flags: MessageFlags::default(),
+                                    });
+                                }
+                            }
+                            if let Some(inb) = last_inbound {
+                                let _ = et.send(Arc::new(crate::bridge_events::BridgeEvent::Inbound(Arc::new(inb))));
+                            }
+                        }
+                    });
+                }
             } else {
                 info!("joined new group (could not decode conversation)");
             }

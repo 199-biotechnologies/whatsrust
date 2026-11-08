@@ -907,6 +907,17 @@ async fn handle_history(bridge: &WhatsAppBridge, req: &HttpRequest) -> Vec<u8> {
     let jid = req.query_get("jid");
     let limit: i64 = req.query_get("limit").and_then(|v| v.parse().ok()).unwrap_or(50).max(1).min(200);
     let before: Option<i64> = req.query_get("before").and_then(|v| v.parse().ok());
+    if req.query_get("triage") == Some("true") {
+        if let Some(j) = jid {
+            let norm_jid = normalize_jid(j);
+            let rows = bridge
+                .triage_engine()
+                .collect_chat_messages(&norm_jid, limit as usize)
+                .await;
+            let count = rows.len();
+            return json_ok(json!({"messages": rows, "count": count}));
+        }
+    }
     match bridge.store().search_inbound(jid, None, limit, before).await {
         Ok(rows) => {
             let count = rows.len();
@@ -1821,6 +1832,7 @@ async fn handle_triage_list(bridge: &WhatsAppBridge, req: &HttpRequest) -> Vec<u
 #[derive(Deserialize)]
 struct TriageJidReq {
     jid: String,
+    text: Option<String>,
 }
 
 async fn handle_triage_retriage(bridge: &WhatsAppBridge, body: &[u8]) -> Vec<u8> {
@@ -1829,6 +1841,20 @@ async fn handle_triage_retriage(bridge: &WhatsAppBridge, body: &[u8]) -> Vec<u8>
         Err(e) => return e,
     };
     let jid = normalize_jid(&req.jid);
+    if let Some(ref extra_text) = req.text {
+        let trimmed = extra_text.trim();
+        if !trimmed.is_empty() {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            let msg_id = format!("NOTE-{ts}");
+            let _ = bridge
+                .store()
+                .insert_inbound(&jid, "557185045827", &msg_id, "text", Some(trimmed), ts, None)
+                .await;
+        }
+    }
     match bridge.triage_engine().triage_chat_now(&jid).await {
         Ok(row) => json_ok(json!({ "triage": row })),
         Err(e) => json_err(500, &format!("retriage failed: {e}")),
@@ -1883,6 +1909,8 @@ async fn handle_triage_approve(bridge: &WhatsAppBridge, body: &[u8]) -> Vec<u8> 
     if reply_text.trim().is_empty() {
         return json_err(400, "draft reply text is empty");
     }
+
+    bridge.triage_engine().record_approved_reply(&jid, &reply_text);
 
     if let Err(e) = bridge.send_message(&jid, &reply_text).await {
         return bridge_err(e);

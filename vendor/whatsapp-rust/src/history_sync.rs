@@ -21,7 +21,12 @@ impl Client {
             return;
         }
 
-        if self.skip_history_sync_enabled() {
+        let is_recent_or_on_demand = matches!(
+            notification.sync_type(),
+            waproto::whatsapp::message::HistorySyncType::Recent
+                | waproto::whatsapp::message::HistorySyncType::OnDemand
+        );
+        if self.skip_history_sync_enabled() && !is_recent_or_on_demand {
             log::debug!(
                 "Skipping history sync for message {} (Type: {:?})",
                 message_id,

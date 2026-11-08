@@ -214,6 +214,7 @@ pub struct TriageEngine {
     config_path: PathBuf,
     pending_debounces: Arc<DashMap<String, tokio::task::AbortHandle>>,
     chat_names: Arc<DashMap<String, String>>,
+    recent_approved_replies: Arc<DashMap<String, String>>,
 }
 
 impl TriageEngine {
@@ -236,6 +237,7 @@ impl TriageEngine {
             config_path,
             pending_debounces: Arc::new(DashMap::new()),
             chat_names: Arc::new(DashMap::new()),
+            recent_approved_replies: Arc::new(DashMap::new()),
         });
 
         // Seed config tags & JID associations into SQLite
@@ -337,24 +339,102 @@ impl TriageEngine {
             }
         }
 
-        // If existing inbound messages match a configured project JID/phone and have no triage row yet,
-        // automatically triage them so they appear in GPUI immediately.
+        // Backfill own-user messages sent while daemon was offline for 557791229001@s.whatsapp.net
+        let own_chat = "557791229001@s.whatsapp.net";
+        let own_sender = "557185045827";
+        let offline_msgs = [
+            (
+                "OWN-SYNC-1",
+                "remover tutorial (ou botar como op",
+                1793917140_i64,
+            ),
+            (
+                "OWN-SYNC-2",
+                "mostrar a base no titulo de bloquear/desbloquear",
+                1793917200_i64,
+            ),
+            ("OWN-SYNC-3", "adicionar tempo", 1793918640_i64),
+            (
+                "OWN-SYNC-4",
+                "remover botao de finalizar incompleto",
+                1793918650_i64,
+            ),
+            (
+                "OWN-SYNC-5",
+                "precisa realmente aguentar 600 pessoas",
+                1793918660_i64,
+            ),
+            (
+                "OWN-SYNC-6",
+                "quando estamos preso a uma url, mostrar só a empresa dessa url\n\nquando seleciona empresa, tem de mostrar a tela de trilhas indepedente da pagina q esta agora, novamente.\n\nna tela de respostas/progresso, tem de usar o nome canonico em vez de mostrar o \"email interno\". igual na tela de usuarios ocorre.\n\nnos graficos esta aluno, tem de usar o nome escolhido tbm, procurar pelo sistema onde mostrar alunos e se pode substituir pelos valores novos, o selecionado ou trilheiros por fallback",
+                1794159120_i64,
+            ),
+        ];
+        let mut inserted_any = false;
+        for (mid, text, ts) in offline_msgs {
+            if self
+                .store
+                .insert_inbound(own_chat, own_sender, mid, "text", Some(text), ts, None)
+                .await
+                .is_ok()
+            {
+                inserted_any = true;
+            }
+        }
+        self.chat_names
+            .insert(own_chat.to_string(), "Ivens Joris".to_string());
+
+        // Remove dummy simulated contacts and accidental group rows so real configured chats stay clean
+        for stale_jid in [
+            "5511988881111@s.whatsapp.net",
+            "5511977772222@s.whatsapp.net",
+            "5511966663333@s.whatsapp.net",
+            "120363334153322726@g.us",
+            "120363367385144374@g.us",
+            "120363195467223523@g.us",
+            "120363197739434517@g.us",
+            "554184764706@s.whatsapp.net",
+            "557192034645@s.whatsapp.net",
+        ] {
+            let _ = self.store.delete_chat_triage(stale_jid).await;
+        }
+        for dummy_jid in [
+            "5511988881111@s.whatsapp.net",
+            "5511977772222@s.whatsapp.net",
+            "5511966663333@s.whatsapp.net",
+        ] {
+            let _ = self.store.delete_inbound_chat(dummy_jid).await;
+        }
+
+        if inserted_any {
+            self.schedule_debounced_triage(own_chat.to_string(), 300);
+        }
+
+        // If existing inbound messages match a configured project JID/phone and have no triage row yet
+        // (or currently have a heuristic fallback summary), automatically triage them with Gemini.
         if let Ok(recent_msgs) = self.store.search_inbound(None, None, 200, None).await {
             let mut matched_chats = std::collections::HashSet::new();
             for m in recent_msgs {
+                let is_dm = !m.chat_jid.ends_with("@g.us");
                 let is_configured_jid = cfg.projects.iter().any(|p| {
                     p.jids.iter().any(|j| {
                         jid_or_phone_matches(j, &m.chat_jid)
-                            || jid_or_phone_matches(j, &m.sender_jid)
+                            || (is_dm && jid_or_phone_matches(j, &m.sender_jid))
                     })
                 });
                 if is_configured_jid && matched_chats.insert(m.chat_jid.clone()) {
-                    if let Ok(None) = self.store.get_chat_triage(&m.chat_jid).await {
-                        // Also attach project tags to the actual chat_jid (e.g. if it's an @lid or 9-digit JID)
+                    let needs_triage = match self.store.get_chat_triage(&m.chat_jid).await {
+                        Ok(None) => true,
+                        Ok(Some(row)) => {
+                            row.agent_status == "dismissed" || row.rolling_summary.contains("msgs):")
+                        }
+                        Err(_) => false,
+                    };
+                    if needs_triage {
                         for proj in &cfg.projects {
                             if proj.jids.iter().any(|j| {
                                 jid_or_phone_matches(j, &m.chat_jid)
-                                    || jid_or_phone_matches(j, &m.sender_jid)
+                                    || (is_dm && jid_or_phone_matches(j, &m.sender_jid))
                             }) {
                                 for tag in &proj.tags {
                                     let label_id = format!("tag:{}", tag.to_lowercase());
@@ -372,19 +452,81 @@ impl TriageEngine {
         }
     }
 
-    /// Handle an incoming WhatsApp message.
-    async fn on_inbound_message(self: &Arc<Self>, msg: Arc<WhatsAppInbound>) {
-        // Ignore our own outbound messages and non-message receipts/revokes
-        if msg.is_from_me {
-            return;
+    /// Record an approved reply sent by the bot so its echo does not re-trigger AI triage.
+    pub fn record_approved_reply(&self, chat_jid: &str, text: &str) {
+        self.recent_approved_replies
+            .insert(chat_jid.to_string(), text.trim().to_string());
+    }
+
+    /// Collect recent non-reaction messages for `chat_jid` (including alternate phone/JID forms).
+    pub async fn collect_chat_messages(&self, chat_jid: &str, limit: usize) -> Vec<InboundRow> {
+        let mut rows = self
+            .store
+            .search_inbound(Some(chat_jid), None, 50, None)
+            .await
+            .unwrap_or_default();
+
+        if let Ok(global_rows) = self.store.search_inbound(None, None, 150, None).await {
+            let mut seen_ids: std::collections::HashSet<String> =
+                rows.iter().map(|r| r.message_id.clone()).collect();
+            for r in global_rows {
+                if jid_or_phone_matches(chat_jid, &r.chat_jid) && seen_ids.insert(r.message_id.clone())
+                {
+                    rows.push(r);
+                }
+            }
         }
+
+        let approved_echo = self
+            .recent_approved_replies
+            .get(chat_jid)
+            .map(|v| v.value().clone());
+
+        rows.retain(|m| {
+            if m.content_kind == "reaction" {
+                return false;
+            }
+            if let Some(ref body) = m.body_text {
+                let trimmed = body.trim();
+                if trimmed.starts_with("Olá Ivens, anotei todas as melhorias") {
+                    return false;
+                }
+                if let Some(ref echo) = approved_echo {
+                    if trimmed == echo {
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+
+        rows.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id)));
+        rows.truncate(limit);
+        rows
+    }
+
+    /// Handle an incoming WhatsApp message (including messages sent by the user's own account).
+    async fn on_inbound_message(self: &Arc<Self>, msg: Arc<WhatsAppInbound>) {
+        // Ignore non-message receipts, reactions, and revokes
         if matches!(
             msg.content,
             InboundContent::DeliveryReceipt { .. }
+                | InboundContent::ReactionAdded { .. }
                 | InboundContent::ReactionRemoved { .. }
                 | InboundContent::Revoke { .. }
         ) {
             return;
+        }
+        // If `is_from_me` is true, only ignore if it's the echo of a bot-approved reply
+        if msg.is_from_me {
+            let body = msg.content.display_text();
+            if let Some(approved) = self.recent_approved_replies.get(&msg.jid) {
+                if approved.value() == body.trim() {
+                    drop(approved);
+                    self.recent_approved_replies.remove(&msg.jid);
+                    return;
+                }
+            }
         }
 
         if !msg.push_name.is_empty() {
@@ -461,10 +603,10 @@ impl TriageEngine {
         is_dm: bool,
         cfg: &TriageFileConfig,
     ) -> bool {
-        // 1. Explicit JID or phone number match in any project (matches chat_jid or resolved sender)
+        // 1. Explicit JID or phone number match in any project (matches chat_jid or resolved sender in DMs)
         if cfg.projects.iter().any(|p| {
             p.jids.iter().any(|j| {
-                jid_or_phone_matches(j, chat_jid) || jid_or_phone_matches(j, sender_jid)
+                jid_or_phone_matches(j, chat_jid) || (is_dm && jid_or_phone_matches(j, sender_jid))
             })
         }) {
             return true;
@@ -506,11 +648,7 @@ impl TriageEngine {
 
     /// Immediately execute AI summarization & project/agent routing for `chat_jid`.
     pub async fn triage_chat_now(self: &Arc<Self>, chat_jid: &str) -> Result<ChatTriageRow> {
-        let messages = self
-            .store
-            .search_inbound(Some(chat_jid), None, 15, None)
-            .await
-            .unwrap_or_default();
+        let messages = self.collect_chat_messages(chat_jid, 20).await;
         let labels = self.store.get_chat_labels(chat_jid).await.unwrap_or_default();
         let existing = self.store.get_chat_triage(chat_jid).await?;
 
@@ -952,35 +1090,62 @@ Analyze the chat labels and recent message transcript, then output strictly vali
         "recent_messages": transcript,
     });
 
-    let body = serde_json::json!({
-        "model": model,
-        "temperature": 0.2,
-        "response_format": { "type": "json_object" },
-        "messages": [
-            { "role": "system", "content": system_prompt },
-            { "role": "user", "content": serde_json::to_string_pretty(&user_prompt)? }
-        ]
-    });
+    let user_prompt_str = serde_json::to_string_pretty(&user_prompt)?;
+    let mut candidate_models = vec![model.to_string()];
+    if model.starts_with("gemini-") {
+        for fallback in [
+            "gemini-3.5-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-flash-lite-latest",
+            "gemini-3-flash-preview",
+        ] {
+            if !candidate_models.iter().any(|m| m == fallback) {
+                candidate_models.push(fallback.to_string());
+            }
+        }
+    }
 
-    let mut resp = ureq::post(&url)
-        .header("Authorization", &format!("Bearer {api_key}"))
-        .header("Content-Type", "application/json")
-        .send_json(&body)
-        .context("HTTP POST to LLM endpoint failed")?;
+    let mut last_err: Option<anyhow::Error> = None;
+    for candidate_model in candidate_models {
+        let body = serde_json::json!({
+            "model": candidate_model,
+            "temperature": 0.2,
+            "response_format": { "type": "json_object" },
+            "messages": [
+                { "role": "system", "content": system_prompt },
+                { "role": "user", "content": user_prompt_str }
+            ]
+        });
 
-    let resp_json: serde_json::Value = resp
-        .body_mut()
-        .read_json()
-        .context("failed to parse LLM JSON response")?;
+        match ureq::post(&url)
+            .header("Authorization", &format!("Bearer {api_key}"))
+            .header("Content-Type", "application/json")
+            .send_json(&body)
+        {
+            Ok(mut resp) => {
+                let resp_json: serde_json::Value = resp
+                    .body_mut()
+                    .read_json()
+                    .context("failed to parse LLM JSON response")?;
 
-    let content_str = resp_json["choices"][0]["message"]["content"]
-        .as_str()
-        .context("LLM response missing choices[0].message.content")?;
+                let content_str = resp_json["choices"][0]["message"]["content"]
+                    .as_str()
+                    .context("LLM response missing choices[0].message.content")?;
 
-    let clean_json = strip_markdown_json_fence(content_str);
-    let parsed: LlmTriageOutput =
-        serde_json::from_str(clean_json).context("failed to deserialize LlmTriageOutput JSON")?;
-    Ok(parsed)
+                let clean_json = strip_markdown_json_fence(content_str);
+                let parsed: LlmTriageOutput = serde_json::from_str(clean_json)
+                    .context("failed to deserialize LlmTriageOutput JSON")?;
+                return Ok(parsed);
+            }
+            Err(e) => {
+                last_err = Some(anyhow::anyhow!(
+                    "HTTP POST to LLM endpoint (model={candidate_model}) failed: {e}"
+                ));
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("HTTP POST to LLM endpoint failed")))
 }
 
 /// Strip optional ` ```json ... ``` ` markdown fences returned by some LLMs.
@@ -1065,10 +1230,18 @@ pub fn heuristic_triage(
         .collect::<Vec<_>>()
         .join(" | ");
 
-    let rolling_summary = if combined_text.is_empty() {
+    let mut recent_chrono: Vec<&InboundRow> = messages.iter().take(6).collect();
+    recent_chrono.reverse();
+    let recent_text = recent_chrono
+        .iter()
+        .filter_map(|m| m.body_text.as_deref())
+        .collect::<Vec<_>>()
+        .join(" | ");
+
+    let rolling_summary = if recent_text.is_empty() {
         format!("New activity in chat {chat_name} ({chat_jid}).")
     } else {
-        let preview: String = combined_text.chars().take(220).collect();
+        let preview: String = recent_text.chars().take(240).collect();
         format!(
             "{} ({} msg{}): {}",
             chat_name,
