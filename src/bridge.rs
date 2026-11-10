@@ -36,7 +36,7 @@ use whatsapp_rust::download::Downloadable;
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust_ureq_http_client::UreqHttpClient;
 
-use crate::storage::Store;
+use crate::storage::{bare_user, DuplicateMedia, HistoryMessageRow, HistoryWrite, Store};
 
 const OUTBOUND_RETRY_DELAY: Duration = Duration::from_millis(500);
 /// Max message IDs to remember for dedup (prevents double-processing on reconnect).
@@ -49,6 +49,41 @@ const MAX_CONCURRENT_DOWNLOADS: usize = 4;
 const MSG_CACHE_CAP: usize = 256;
 /// TTL for cached group metadata (5 minutes).
 const GROUP_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// How long a synchronous send (`enqueue_and_wait`) waits for the outbound worker to report
+/// the job Sent/Failed before giving up with [`SendTimedOut`].
+pub const SYNC_SEND_WAIT: Duration = Duration::from_secs(30);
+
+/// Extra time a client waits beyond [`SYNC_SEND_WAIT`], so the daemon's structured 504
+/// (carrying the job_id) reaches it before the client's own read timeout fires.
+const CLIENT_WAIT_MARGIN: Duration = Duration::from_secs(15);
+
+/// Read timeout for clients (CLI, MCP) calling an endpoint that may block for up to
+/// [`SYNC_SEND_WAIT`]. Strictly longer than the daemon's wait, so a slow send surfaces as
+/// the daemon's 504 (with job_id and "do not retry") instead of a bare client-side timeout.
+pub const SYNC_CLIENT_TIMEOUT: Duration = SYNC_SEND_WAIT.saturating_add(CLIENT_WAIT_MARGIN);
+
+/// A synchronous send was not reported Sent/Failed within [`SYNC_SEND_WAIT`]. The job is
+/// still queued and is usually delivered later, so the caller must NOT retry the send
+/// (that would deliver a duplicate); `job_id` identifies the queued job.
+#[derive(Debug)]
+pub struct SendTimedOut {
+    /// Outbound queue job that is still pending delivery.
+    pub job_id: i64,
+}
+
+impl std::fmt::Display for SendTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "send timed out after {}s: job {} is still queued and may still be delivered; do not retry",
+            SYNC_SEND_WAIT.as_secs(),
+            self.job_id
+        )
+    }
+}
+
+impl std::error::Error for SendTimedOut {}
 
 // ---------------------------------------------------------------------------
 // Group metadata cache
@@ -431,17 +466,28 @@ impl InboundContent {
 
     /// Extract a human-readable summary for display.
     pub fn display_text(&self) -> String {
+        self.display_text_with_media_len(None)
+    }
+
+    /// [`display_text`](Self::display_text), showing `media_len` as the size of a media variant
+    /// instead of the length of its bytes. A history row carries no bytes (nothing is downloaded,
+    /// ADR 0048), so its label takes the size from the proto's `file_length`: the length of the
+    /// decrypted file, which is what a download would have measured.
+    pub(crate) fn display_text_with_media_len(&self, media_len: Option<u64>) -> String {
+        let size_of = |data: &Arc<[u8]>| {
+            format_size(media_len.map_or(data.len(), |n| usize::try_from(n).unwrap_or(usize::MAX)))
+        };
         match self {
             Self::Text { body, .. } => body.clone(),
             Self::Image { caption, data, .. } => {
-                let size = format_size(data.len());
+                let size = size_of(data);
                 match caption {
                     Some(c) => format!("[image {size}] {c}"),
                     None => format!("[image {size}]"),
                 }
             }
             Self::Audio { data, seconds, is_voice, .. } => {
-                let size = format_size(data.len());
+                let size = size_of(data);
                 let kind = if *is_voice { "voice" } else { "audio" };
                 match seconds {
                     Some(s) => format!("[{kind} {s}s {size}]"),
@@ -449,21 +495,21 @@ impl InboundContent {
                 }
             }
             Self::Video { caption, data, .. } => {
-                let size = format_size(data.len());
+                let size = size_of(data);
                 match caption {
                     Some(c) => format!("[video {size}] {c}"),
                     None => format!("[video {size}]"),
                 }
             }
             Self::Document { filename, data, caption, .. } => {
-                let size = format_size(data.len());
+                let size = size_of(data);
                 match caption {
                     Some(c) => format!("[doc: {filename} {size}] {c}"),
                     None => format!("[doc: {filename} {size}]"),
                 }
             }
             Self::Sticker { is_animated, data, .. } => {
-                let size = format_size(data.len());
+                let size = size_of(data);
                 if *is_animated {
                     format!("[animated sticker {size}]")
                 } else {
@@ -489,6 +535,54 @@ impl InboundContent {
                 format!("[receipt: {status} for {} message(s)]", message_ids.len())
             }
         }
+    }
+
+    /// Extract the bare natural-language text to embed for semantic search (ADR 0016), distinct
+    /// from `display_text()` — no synthetic bracketed labels, no size/duration metadata.
+    ///
+    /// `None` means "not embeddable" and drives write-time `embed_status='skipped'` classification
+    /// (M2.2); `Some(text)` drives `embed_status='pending'`. The returned *string* itself is
+    /// discarded at write time (Option C, ADR 0038) — only `.is_some()` is consulted — the bare
+    /// text is re-derived from the stored `body_text` at drain time (M2.3.9, kind-gated).
+    pub fn embeddable_text(&self) -> Option<String> {
+        match self {
+            Self::Text { body, .. } => {
+                if body.is_empty() { None } else { Some(body.clone()) }
+            }
+            Self::Image { caption, .. }
+            | Self::Video { caption, .. }
+            | Self::Document { caption, .. } => caption.clone().filter(|c| !c.is_empty()),
+            Self::PollCreated { question, options, .. } => {
+                if options.is_empty() {
+                    Some(question.clone())
+                } else {
+                    Some(format!("{question} | {}", options.join(" | ")))
+                }
+            }
+            Self::Contact { display_name, .. } => {
+                if display_name.is_empty() { None } else { Some(display_name.clone()) }
+            }
+            Self::Location { name, .. } => name.clone().filter(|n| !n.is_empty()),
+            // Everything else is not genuine natural language (ADR 0016): captionless media,
+            // stickers (even with alt-text), reactions, edits (carries text but ADR 0016 places
+            // it in "skipped" — see ADR 0038), revokes, poll votes, delivery receipts.
+            Self::Audio { .. }
+            | Self::Sticker { .. }
+            | Self::ReactionAdded { .. }
+            | Self::ReactionRemoved { .. }
+            | Self::Edit { .. }
+            | Self::Revoke { .. }
+            | Self::PollVote { .. }
+            | Self::DeliveryReceipt { .. } => None,
+        }
+    }
+
+    /// Classify write-time `embed_status` (ADR 0016/0038, M2.2) from `embeddable_text()`:
+    /// `"pending"` when there is bare natural-language text to embed, `"skipped"` otherwise.
+    /// Centralizes the classification so both write call sites (live ingest and backfill) derive
+    /// it identically instead of re-deriving the same ternary twice.
+    pub fn embed_status(&self) -> &'static str {
+        if self.embeddable_text().is_some() { "pending" } else { "skipped" }
     }
 }
 
@@ -681,11 +775,26 @@ pub struct BridgeConfig {
     pub pair_phone: Option<String>,
     /// Maximum reconnection delay (caps exponential backoff)
     pub max_reconnect_delay: Duration,
-    /// Skip history sync on connect (prevents "deaf client" bug with large offline queues)
+    /// Skip history sync on connect. Default false (history sync ON): the bootstrap
+    /// delivers the trusted-contact tokens WhatsApp requires for 1:1 DMs (token-less
+    /// DMs are nacked `463 MissingTcToken`) + pushname/nct_salt. The legacy "deaf
+    /// client" rationale for skipping is obsolete on current wa-rs (history is
+    /// processed on a dedicated worker, off the live path). See ADR 0037.
     pub skip_history_sync: bool,
+    /// Store the messages of the history package the phone sends when the device is linked
+    /// (`messages.source = "bootstrap"`), so those chats have an anchor for `fetch-history`.
+    /// Default true. When false, such chunks are ignored; a late answer to an on-demand fetch
+    /// is stored either way. Has no effect when `skip_history_sync` is true (nothing arrives).
+    /// Only pairing delivers the package, so an already-paired profile gets nothing from it.
+    /// See ADR 0048.
+    pub store_pairing_history: bool,
     /// Automatically send read receipts for inbound messages after enqueue.
     pub auto_mark_read: bool,
     /// If non-empty, only process inbound messages from these phone numbers (digits only).
+    /// A message from anyone else is dropped: no event, no inbound dispatch, no read receipt and
+    /// no stored row, with one exception: a sender revoke ("delete for everyone") from anyone is
+    /// stored as its revoke row (and nothing else happens to it), because stored history keeps
+    /// every sender's media and the media download must see that its sender deleted it.
     pub allowed_numbers: Vec<String>,
     /// Minimum interval between outbound sends (anti-ban pacing, millis).
     pub min_send_interval_ms: u64,
@@ -707,10 +816,73 @@ pub struct BridgeConfig {
     pub max_outbound_retries: i32,
     /// Optional channel to receive presence events (typing, recording indicators).
     pub presence_tx: Option<mpsc::Sender<PresenceEvent>>,
-    /// Device name shown in WhatsApp's "Linked Devices" list (default: "Habb").
+    /// Device name shown in WhatsApp's "Linked Devices" list (default: "whatsrust").
+    ///
+    /// Only takes effect while **pairing a new device**: WhatsApp reads `device_props`
+    /// from the client payload sent while unpaired, but the login payload an
+    /// already-paired device sends on every reconnect never resends it (wa-rs
+    /// `Device::get_client_payload`, `wacore/src/store/device.rs`) — the name is fixed
+    /// for the life of that pairing. Once paired, the name actually used is the one
+    /// saved under the `device_name` metadata key at pairing time (see
+    /// `resolve_device_name`), and this field is ignored. To rename, unlink the device
+    /// in WhatsApp → Linked Devices and restart to re-pair with a new value here (or via
+    /// `WHATSRUST_DEVICE_NAME`).
     pub device_name: String,
     /// Maximum message IDs tracked for dedup (default: 4096).
     pub dedup_capacity: usize,
+
+    // ---- Backfill knobs (Wave C / ADR 0021-0023) ----
+
+    /// Backfill worker base delay between batches in seconds (default: 4).
+    /// Guarded: floor 3 (WHATSRUST_DANGEROUSLY_ALLOW_FAST_BACKFILL to override).
+    pub backfill_interval_secs: u64,
+    /// Maximum concurrent backfill jobs (default: 1).
+    /// Guarded: ceiling 3 (WHATSRUST_DANGEROUSLY_ALLOW_HIGH_CONCURRENCY to override).
+    ///
+    /// **NOTE:** this field is validated for safety but is **not yet wired** into the
+    /// worker — single-FIFO backfill is the standing design (ADR 0026).
+    /// Multi-worker concurrency is a potential future enhancement. A startup warn! is emitted when > 1.
+    pub backfill_max_concurrent: u32,
+    /// Maximum messages per backfill request (daemon-side clamp, default: 50000).
+    /// Guarded: ceiling 50000 (WHATSRUST_DANGEROUSLY_ALLOW_HUGE_FETCH to override).
+    pub backfill_max_messages: i64,
+    /// Batch size for backfill worker (messages per WA request, default: 50).
+    pub backfill_batch_size: i32,
+    /// Backstop: maximum total messages per backfill job (default: 20000).
+    pub backfill_backstop: u32,
+    /// Jitter fraction for backfill pacer (default: 0.4).
+    pub backfill_jitter_frac: f64,
+    /// Per-chat cooldown between backfill jobs in seconds (default: 300).
+    pub backfill_cooldown_secs: i64,
+    /// Maximum number of active+queued backfill jobs (default: 5).
+    pub backfill_queue_depth: i64,
+
+    // ---- Embedder drain worker knobs (M2.3 / ADR 0015/0038) ----
+
+    /// Embedder drain worker periodic interval in seconds (default: 60).
+    /// Unguarded per ADR 0022 (local compute only, no ban risk).
+    pub embedder_drain_interval_secs: u64,
+    /// Embedder batch size (default: 64), clamped to model_info().max_batch if advertised.
+    pub embedder_batch_size: usize,
+    /// Embedder backoff cap in seconds for transport failures (default: 60).
+    pub embedder_backoff_cap_secs: u64,
+    /// Embedder loading timeout in seconds (continuous, default: 60).
+    pub embedder_loading_timeout_secs: u64,
+    /// Consecutive transport/loading failures before dropping to Notify-only (default: 10).
+    pub embedder_failure_threshold: u32,
+    /// Minimum cosine similarity floor for vector-only candidates (ADR 0041, default: 0.55).
+    /// Calibrated for bge-m3, the default model (`make run-semantic`); re-measure with
+    /// `make calibrate` when switching models — the floor is model-specific.
+    /// Lexical candidates are always kept regardless of this threshold.
+    pub semantic_min_score: f32,
+    /// Maximum vectors to scan per query before falling back to lexical-only (ADR 0041, default: 50000).
+    pub semantic_scan_cap: usize,
+    /// Overall budget in seconds for `search`'s query-embed path — covers both waiting for
+    /// the sidecar to finish loading AND waiting for the embed reply (ADR 0042, default: 20).
+    /// Kept below the CLI/MCP client timeouts ([`SYNC_CLIENT_TIMEOUT`], `api.rs::cli_get`,
+    /// `mcp.rs::http_get`/`http_post`) so an interactive caller never gives up before `search`
+    /// itself does; a configured value >= that timeout logs a startup warning.
+    pub semantic_query_timeout_secs: u64,
 }
 
 impl Default for BridgeConfig {
@@ -720,7 +892,8 @@ impl Default for BridgeConfig {
             db_path: PathBuf::from("whatsapp.db"),
             pair_phone: None,
             max_reconnect_delay: Duration::from_secs(60),
-            skip_history_sync: true,
+            skip_history_sync: false, // history sync ON by default (needed for 1:1 DM tctokens); see ADR 0037
+            store_pairing_history: true, // keep the pairing package's messages (fetch anchors); see ADR 0048
             auto_mark_read: true,
             allowed_numbers: Vec::new(),
             min_send_interval_ms: 400,
@@ -732,8 +905,24 @@ impl Default for BridgeConfig {
             prune_interval_secs: 3600,
             max_outbound_retries: 3,
             presence_tx: None,
-            device_name: "Habb".to_string(),
+            device_name: "whatsrust".to_string(),
             dedup_capacity: DEDUP_CACHE_CAPACITY,
+            backfill_interval_secs: 4,
+            backfill_max_concurrent: 1,
+            backfill_max_messages: 50_000,
+            backfill_batch_size: 50,
+            backfill_backstop: 20_000,
+            backfill_jitter_frac: 0.4,
+            backfill_cooldown_secs: 300,
+            backfill_queue_depth: 5,
+            embedder_drain_interval_secs: 60,
+            embedder_batch_size: 64,
+            embedder_backoff_cap_secs: 60,
+            embedder_loading_timeout_secs: 60,
+            embedder_failure_threshold: 10,
+            semantic_min_score: 0.55,
+            semantic_scan_cap: 50_000,
+            semantic_query_timeout_secs: 20,
         }
     }
 }
@@ -786,6 +975,10 @@ type MsgCache = Arc<ParkingMutex<BoundedMsgCache>>;
 pub struct WhatsAppBridge {
     /// Wakes the outbound worker after a new job is enqueued.
     outbound_notify: Arc<tokio::sync::Notify>,
+    /// Wakes the backfill worker after a new job is enqueued.
+    backfill_notify: Arc<tokio::sync::Notify>,
+    /// Wakes the embedding-drain worker after a new pending row is classified (M2.3.2).
+    embed_notify: Arc<tokio::sync::Notify>,
     state_rx: watch::Receiver<BridgeState>,
     #[allow(dead_code)] // Used by agent integrations via subscribe_qr()
     qr_rx: watch::Receiver<Option<String>>,
@@ -803,6 +996,96 @@ pub struct WhatsAppBridge {
     event_tx: tokio::sync::broadcast::Sender<Arc<crate::bridge_events::BridgeEvent>>,
     /// Cached group metadata (TTL-based, invalidated on group mutation).
     group_cache: GroupCacheHandle,
+    /// Backfill config values exposed to the API handler.
+    backfill_cooldown_secs: i64,
+    backfill_queue_depth: i64,
+    backfill_max_messages: i64,
+    /// Single shared embedder instance (M2.3.10 / ADR 0038). `None` when unconfigured or construction failed.
+    /// Shared via mutex so `active_model_id()` can access it after `run_bridge` constructs it.
+    embedder: Arc<ParkingMutex<Option<Arc<dyn crate::embedder::Embedder>>>>,
+    /// Database path, used by purge_embeddings and the watchdog (M2.5).
+    db_path: PathBuf,
+    /// Minimum cosine similarity floor for vector-only candidates (ADR 0041).
+    semantic_min_score: f32,
+    /// Maximum vectors to scan per query before falling back to lexical-only (ADR 0041).
+    semantic_scan_cap: usize,
+    /// Overall budget for `search`'s query-embed path: health-poll + embed wait (ADR 0042).
+    semantic_query_timeout: Duration,
+    /// Shared cap-hit circuit breaker between `search` and the embedding-drain worker
+    /// (ADR 0042). Also handed to the drain worker's spawn site in `run_bridge`.
+    semantic_cooldown: Arc<crate::embed_drain::SemanticCooldown>,
+}
+
+// ---------------------------------------------------------------------------
+// search()'s query-embed wait — ADR 0042
+// ---------------------------------------------------------------------------
+
+/// Poll interval while waiting for the sidecar to leave `HealthStatus::Loading` (ADR 0042
+/// decision 2).
+const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Checkpoints (elapsed seconds since the embed wait started) at which a still-pending query
+/// embed logs a warning, so operators can see the sidecar is slow (e.g. swapping) instead of
+/// silently waiting out the whole budget (ADR 0042 decision 2). Only checkpoints that fall
+/// strictly inside the remaining budget actually fire.
+const QUERY_EMBED_CHECKPOINTS_SECS: [u64; 3] = [5, 10, 20];
+
+/// Outcome of [`wait_for_query_embed`].
+enum QueryEmbedOutcome {
+    Ok(Vec<Vec<f32>>),
+    Err(anyhow::Error),
+    /// The whole remaining budget elapsed before the reply arrived.
+    TimedOut,
+}
+
+/// The boxed future returned by `Embedder::embed` (an `#[async_trait]` method) — named here
+/// purely to keep `wait_for_query_embed`'s signature readable.
+type EmbedFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Vec<Vec<f32>>>> + Send + 'a>>;
+
+/// Wait for the query-embed reply, never re-sending it (ADR 0042 decision 2): a re-send would
+/// only queue behind the original request in the sidecar's one-at-a-time stdin loop, so it
+/// cannot come back sooner, and would make the sidecar recompute the same embedding on a
+/// machine that may already be swapping. Logs at escalating checkpoints
+/// (`QUERY_EMBED_CHECKPOINTS_SECS`, clipped to `budget`) while still pending.
+///
+/// Returns [`QueryEmbedOutcome::TimedOut`] if `budget` elapses first. Dropping `embed_future`
+/// at that point is safe: the cancellation-safe `StdioEmbedder` (ADR 0042 item 1) just stops
+/// waiting for that request; any late reply is discarded, and the sidecar itself keeps
+/// answering requests in order.
+async fn wait_for_query_embed(mut embed_future: EmbedFuture<'_>, budget: Duration) -> QueryEmbedOutcome {
+    let start = tokio::time::Instant::now();
+    let deadline = start + budget;
+    let mut next_checkpoint = 0usize;
+
+    loop {
+        let checkpoint_at = QUERY_EMBED_CHECKPOINTS_SECS
+            .get(next_checkpoint)
+            .map(|&secs| start + Duration::from_secs(secs))
+            .filter(|&t| t < deadline);
+        let wake_at = checkpoint_at.unwrap_or(deadline);
+
+        tokio::select! {
+            result = &mut embed_future => {
+                return match result {
+                    Ok(v) => QueryEmbedOutcome::Ok(v),
+                    Err(e) => QueryEmbedOutcome::Err(e),
+                };
+            }
+            _ = tokio::time::sleep_until(wake_at) => {
+                match checkpoint_at {
+                    Some(_) => {
+                        let elapsed = tokio::time::Instant::now().saturating_duration_since(start).as_secs();
+                        tracing::warn!(
+                            "search: query embed still pending after {}s (sidecar slow — likely swapping)",
+                            elapsed
+                        );
+                        next_checkpoint += 1;
+                    }
+                    None => return QueryEmbedOutcome::TimedOut,
+                }
+            }
+        }
+    }
 }
 
 impl WhatsAppBridge {
@@ -816,6 +1099,8 @@ impl WhatsAppBridge {
         let (state_tx, state_rx) = watch::channel(BridgeState::Disconnected);
         let (qr_tx, qr_rx) = watch::channel::<Option<String>>(None);
         let outbound_notify = Arc::new(tokio::sync::Notify::new());
+        let backfill_notify = Arc::new(tokio::sync::Notify::new());
+        let embed_notify = Arc::new(tokio::sync::Notify::new());
         let client_handle: Arc<ParkingMutex<Option<Arc<Client>>>> =
             Arc::new(ParkingMutex::new(None));
         let rr_tx = spawn_scheduler(None, 200);
@@ -824,10 +1109,27 @@ impl WhatsAppBridge {
         let subscribed_presence: Arc<DashSet<String>> = Arc::new(DashSet::new());
         let group_cache: GroupCacheHandle = Arc::new(ParkingMutex::new(GroupCache::new()));
         let (event_tx, _event_rx) = crate::bridge_events::new_event_bus();
+        let embedder_handle: Arc<ParkingMutex<Option<Arc<dyn crate::embedder::Embedder>>>> =
+            Arc::new(ParkingMutex::new(None));
+        // ADR 0042: shared cap-hit circuit breaker between search and the drain worker.
+        // Constructed synchronously (unlike the embedder, it needs no async setup), so one
+        // clone can be handed to run_bridge's drain-worker spawn site while another stays
+        // here for search.
+        let semantic_cooldown: Arc<crate::embed_drain::SemanticCooldown> =
+            Arc::new(crate::embed_drain::SemanticCooldown::new());
 
         // Open store early so bridge methods can access it (e.g. poll key storage)
         let store = Store::new(&config.db_path).expect("failed to open database for bridge");
         let metrics = Arc::new(BridgeMetrics::new());
+
+        // Extract backfill config values before config is moved into run_bridge.
+        let backfill_cooldown_secs = config.backfill_cooldown_secs;
+        let backfill_queue_depth = config.backfill_queue_depth;
+        let backfill_max_messages = config.backfill_max_messages;
+        let db_path = config.db_path.clone();
+        let semantic_min_score = config.semantic_min_score;
+        let semantic_scan_cap = config.semantic_scan_cap;
+        let semantic_query_timeout = Duration::from_secs(config.semantic_query_timeout_secs);
 
         let cancel_clone = cancel.clone();
         let ch = client_handle.clone();
@@ -837,12 +1139,16 @@ impl WhatsAppBridge {
         let sp = send_pacer.clone();
         let sub_pres = subscribed_presence.clone();
         let on = outbound_notify.clone();
+        let bn = backfill_notify.clone();
+        let en = embed_notify.clone();
         let et = event_tx.clone();
         let st = store.clone();
         let gc = group_cache.clone();
+        let emb_handle = embedder_handle.clone();
+        let sem_cooldown = semantic_cooldown.clone();
         tokio::spawn(async move {
             if let Err(e) =
-                run_bridge(config, inbound_tx, state_tx, qr_tx, cancel_clone, ch, rr, mc, met, sp, sub_pres, on, et, st, gc).await
+                run_bridge(config, inbound_tx, state_tx, qr_tx, cancel_clone, ch, rr, mc, met, sp, sub_pres, on, bn, en, et, st, gc, emb_handle, sem_cooldown).await
             {
                 error!(error = %e, "WhatsApp bridge exited with error");
             }
@@ -850,6 +1156,8 @@ impl WhatsAppBridge {
 
         Self {
             outbound_notify,
+            backfill_notify,
+            embed_notify,
             state_rx,
             qr_rx,
             cancel,
@@ -862,6 +1170,15 @@ impl WhatsAppBridge {
             subscribed_presence,
             event_tx,
             group_cache,
+            backfill_cooldown_secs,
+            backfill_queue_depth,
+            backfill_max_messages,
+            embedder: embedder_handle, // Populated in run_bridge (async context)
+            db_path,
+            semantic_min_score,
+            semantic_scan_cap,
+            semantic_query_timeout,
+            semantic_cooldown,
         }
     }
 
@@ -954,8 +1271,8 @@ impl WhatsAppBridge {
                 .into_iter()
                 .map(|p| GroupParticipantInfo {
                     jid: p.jid.to_string(),
-                    phone: p.phone_number.map(|pn| pn.to_string()),
-                    is_admin: p.is_admin,
+                    phone: p.phone_number.as_ref().map(|pn| pn.to_string()),
+                    is_admin: p.is_admin(),
                 })
                 .collect(),
         };
@@ -977,8 +1294,8 @@ impl WhatsAppBridge {
                     .into_iter()
                     .map(|p| GroupParticipantInfo {
                         jid: p.jid.to_string(),
-                        phone: p.phone_number.map(|pn| pn.to_string()),
-                        is_admin: p.is_admin,
+                        phone: p.phone_number.as_ref().map(|pn| pn.to_string()),
+                        is_admin: p.is_admin(),
                     })
                     .collect(),
             })
@@ -1005,7 +1322,7 @@ impl WhatsAppBridge {
             .collect::<Result<Vec<_>>>()?;
         let opts = GroupCreateOptions::new(name).with_participants(participant_opts);
         let result = client.groups().create_group(opts).await?;
-        Ok(result.gid.to_string())
+        Ok(result.metadata.id.to_string())
     }
 
     /// Set the subject (title) of a group.
@@ -1225,12 +1542,66 @@ impl WhatsAppBridge {
         &self.store
     }
 
+    /// Get a reference to the backfill notify handle (to wake the worker after enqueueing).
+    pub fn backfill_notify(&self) -> &Arc<tokio::sync::Notify> {
+        &self.backfill_notify
+    }
+
+    /// Get a reference to the embedding-drain notify handle (M2.3.2).
+    pub fn embed_notify(&self) -> &Arc<tokio::sync::Notify> {
+        &self.embed_notify
+    }
+
+    /// Get the active embedder model ID for M2.3.8 circuit breaker; `None` if no embedder configured.
+    pub fn active_model_id(&self) -> Option<String> {
+        self.embedder
+            .lock()
+            .as_ref()
+            .map(|e| e.model_info().model_id)
+    }
+
+    /// Backfill config values for the API trigger handler.
+    pub fn backfill_config(&self) -> (i64, i64, i64) {
+        (self.backfill_cooldown_secs, self.backfill_queue_depth, self.backfill_max_messages)
+    }
+
     pub fn metrics(&self) -> &BridgeMetrics {
         &self.metrics
     }
 
     pub async fn queue_depth(&self) -> i64 {
         self.store.outbound_queue_depth().await.unwrap_or(-1)
+    }
+
+    /// Get embedding status counts for observability (M2.6.5).
+    /// Returns counts by embed_status ('pending', 'embedded', 'failed', 'skipped').
+    pub async fn embedding_status_counts(&self) -> serde_json::Value {
+        let active_model = self.active_model_id();
+        let counts = self
+            .store
+            .embedding_status_counts(active_model.as_deref())
+            .await
+            .unwrap_or_default();
+
+        // Build JSON object with model_id as a string (or null).
+        let mut obj = serde_json::Map::new();
+        if let Some(model) = active_model {
+            obj.insert("model_id".to_string(), serde_json::json!(model));
+            obj.insert("embedded".to_string(), serde_json::json!(counts.get("embedded").copied().unwrap_or(0)));
+            obj.insert("pending".to_string(), serde_json::json!(counts.get("pending").copied().unwrap_or(0)));
+        } else {
+            obj.insert("model_id".to_string(), serde_json::Value::Null);
+        }
+        obj.insert("failed".to_string(), serde_json::json!(counts.get("failed").copied().unwrap_or(0)));
+        obj.insert("skipped".to_string(), serde_json::json!(counts.get("skipped").copied().unwrap_or(0)));
+
+        serde_json::Value::Object(obj)
+    }
+
+    /// Saved device name (set at pairing time; see `resolve_device_name`). `None` until
+    /// the device has completed pairing. Exposed via `/api/status`.
+    pub async fn device_name(&self) -> Option<String> {
+        self.store.get_metadata("device_name").await.unwrap_or(None)
     }
 
     /// Get the current QR code data (None if already paired or not yet generated).
@@ -1242,14 +1613,299 @@ impl WhatsAppBridge {
         self.state() == BridgeState::Connected && get_client_handle(&self.client_handle).is_some()
     }
 
+    /// Run the dev-only media probe (the `media-probe` REPL command; design 2026-10-29 §13
+    /// phase 1). It prints its own report; see `crate::media_probe`.
+    #[cfg(feature = "media-probe")]
+    pub async fn media_probe(&self, args: &[&str]) {
+        let client = if self.is_connected() { get_client_handle(&self.client_handle) } else { None };
+        let live: Vec<(String, crate::storage::MediaRefRow)> = {
+            let cache = self.msg_cache.lock();
+            cache
+                .order
+                .iter()
+                .rev()
+                .filter_map(|id| cache.map.get(id).and_then(|m| cached_media_ref(m)).map(|r| (id.clone(), r)))
+                .collect()
+        };
+        crate::media_probe::run(client, &self.store, &live, args).await;
+    }
+
+    /// Semantic search with FTS5 fallback (M2.4.3-4, ADR 0042). When an embedder is
+    /// configured+healthy AND vectors exist for the active model: (1) embed query, (2) FTS5
+    /// recall widened to ~200 candidates, (3) fetch vectors, (4) cosine-rerank, (5) truncate
+    /// to limit. Otherwise: byte-identical fallback to the M1.3 lexical FTS5/BM25 path.
+    ///
+    /// Returns `InboundRow`-shaped results (shape unchanged from M1.3 — only order differs).
+    /// Additive-only: candidates without active-model vectors are NOT dropped — they keep their
+    /// FTS rank, appended after the cosine-reranked vectorized subset.
+    ///
+    /// ADR 0042: the query-embed path is bounded by one overall budget
+    /// (`semantic_query_timeout`, covering both waiting for the sidecar to finish loading and
+    /// waiting for the embed reply), waits for that SAME in-flight embed request rather than
+    /// re-sending it, and — if the budget runs out — enters a shared cool-down so later
+    /// searches skip the embed entirely until it elapses.
+    pub async fn search(
+        &self,
+        chat_jid: Option<&str>,
+        query: &str,
+        limit: i64,
+        before_ts: Option<i64>,
+    ) -> anyhow::Result<Vec<crate::storage::InboundRow>> {
+        use crate::embedder::cosine_similarity;
+
+        // Fallback decision: no embedder, unhealthy, or zero active-model vectors → pure lexical.
+        let embedder_opt = self.embedder.lock().clone();
+        let embedder = match embedder_opt {
+            Some(e) => e,
+            None => {
+                // No embedder configured → fallback (M2.4.4).
+                return self.store.search_inbound(chat_jid, Some(query), limit, before_ts).await.map_err(Into::into);
+            }
+        };
+
+        // ADR 0042 decision 3: while cooling down from a prior cap-hit, skip health()/embed()
+        // entirely — instant lexical results, no sidecar round trip at all.
+        if self.semantic_cooldown.is_active() {
+            tracing::debug!("search: semantic cool-down active, skipping embed");
+            return self.store.search_inbound(chat_jid, Some(query), limit, before_ts).await.map_err(Into::into);
+        }
+
+        // ADR 0042 decision 2: one overall budget covers BOTH waiting for the sidecar to
+        // finish loading AND waiting for the embed reply.
+        let deadline = tokio::time::Instant::now() + self.semantic_query_timeout;
+
+        // Poll health until Ok or the budget runs out (ADR 0024 "wait, don't fall back yet").
+        // `Error(..)` → fallback immediately, same as before ADR 0042.
+        loop {
+            match embedder.health().await {
+                crate::embedder::HealthStatus::Ok => break,
+                crate::embedder::HealthStatus::Error(detail) => {
+                    tracing::debug!("search: embedder health error ({}), falling back to lexical", detail);
+                    return self.store.search_inbound(chat_jid, Some(query), limit, before_ts).await.map_err(Into::into);
+                }
+                crate::embedder::HealthStatus::Loading => {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        // Budget exhausted while still loading — cap-hit (ADR 0042 decision 3).
+                        tracing::debug!("search: embedder still loading after the whole budget, falling back to lexical");
+                        self.semantic_cooldown.on_cap_hit();
+                        return self.store.search_inbound(chat_jid, Some(query), limit, before_ts).await.map_err(Into::into);
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    tokio::time::sleep(std::cmp::min(remaining, HEALTH_POLL_INTERVAL)).await;
+                }
+            }
+        }
+
+        // Embed the query, waiting for the SAME in-flight request with whatever budget is
+        // left — NEVER re-sent (ADR 0042 decision 2): a re-send would just queue behind the
+        // original in the sidecar's one-at-a-time stdin loop and can't come back sooner.
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let query_texts = [query.to_string()];
+        let embed_future = embedder.embed(&query_texts);
+        let query_vec = match wait_for_query_embed(embed_future, remaining).await {
+            QueryEmbedOutcome::Ok(mut vecs) if !vecs.is_empty() => {
+                // Budget not exhausted — the sidecar answered. Reset the shared cool-down
+                // (ADR 0042 decision 3): a no-op if it wasn't active.
+                self.semantic_cooldown.reset("search");
+                vecs.remove(0)
+            }
+            QueryEmbedOutcome::Ok(_) => {
+                // Empty response → fallback (not a cap-hit — the sidecar answered in time).
+                self.semantic_cooldown.reset("search");
+                return self.store.search_inbound(chat_jid, Some(query), limit, before_ts).await.map_err(Into::into);
+            }
+            QueryEmbedOutcome::Err(e) => {
+                // Embed error → fallback (not a cap-hit — the sidecar answered in time).
+                tracing::debug!("search: query embed failed ({}), falling back to lexical", e);
+                return self.store.search_inbound(chat_jid, Some(query), limit, before_ts).await.map_err(Into::into);
+            }
+            QueryEmbedOutcome::TimedOut => {
+                // Whole budget exhausted waiting for the reply — cap-hit (ADR 0042 decision 3).
+                // Dropping embed_future here is safe: the cancellation-safe StdioEmbedder (ADR
+                // 0042 item 1) just stops waiting; any late reply is discarded.
+                tracing::debug!("search: query embed exhausted the budget, falling back to lexical");
+                self.semantic_cooldown.on_cap_hit();
+                return self.store.search_inbound(chat_jid, Some(query), limit, before_ts).await.map_err(Into::into);
+            }
+        };
+
+        // Check if any vectors exist for the active model (M2.4.4 — zero vectors → fallback).
+        let active_model = match self.active_model_id() {
+            Some(m) => m,
+            None => {
+                // No active model (shouldn't happen given we have an embedder, but defend).
+                return self.store.search_inbound(chat_jid, Some(query), limit, before_ts).await.map_err(Into::into);
+            }
+        };
+
+        // ADR 0041: Hybrid recall (lexical + vector). Check scan cap before vector recall.
+        let vector_count = self.store.count_scoped_vectors(&active_model, chat_jid, before_ts).await?;
+
+        if vector_count == 0 {
+            // Zero vectors for active model → fallback (M2.4.4).
+            return self.store.search_inbound(chat_jid, Some(query), limit, before_ts).await.map_err(Into::into);
+        }
+
+        if vector_count > self.semantic_scan_cap {
+            // Scan cap exceeded → skip vector recall, fall back to M2.4 rerank-only path.
+            tracing::debug!(
+                "search: vector count ({}) exceeds scan cap ({}), skipping vector recall",
+                vector_count,
+                self.semantic_scan_cap
+            );
+            // M2.4 path: FTS5 recall + rerank the lexical candidates.
+            let recall_width = std::cmp::max(200, limit);
+            let candidates = self.store.search_inbound(chat_jid, Some(query), recall_width, before_ts).await?;
+
+            if candidates.is_empty() {
+                return Ok(candidates);
+            }
+
+            let candidate_ids: Vec<String> = candidates.iter().map(|r| r.message_id.clone()).collect();
+            let vectors = self.store.fetch_embeddings_for_candidates(&candidate_ids, &active_model).await?;
+
+            let mut scored: Vec<(crate::storage::InboundRow, f32)> = Vec::new();
+            let mut unvectored: Vec<crate::storage::InboundRow> = Vec::new();
+
+            for row in candidates {
+                if let Some(candidate_vec) = vectors.get(&row.message_id) {
+                    match cosine_similarity(&query_vec, candidate_vec) {
+                        Ok(score) => scored.push((row, score)),
+                        Err(e) => {
+                            tracing::warn!(
+                                "search: cosine failed for message_id {} ({}), treating as unvectored",
+                                row.message_id,
+                                e
+                            );
+                            unvectored.push(row);
+                        }
+                    }
+                } else {
+                    unvectored.push(row);
+                }
+            }
+
+            scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+            let mut result: Vec<crate::storage::InboundRow> = scored.into_iter().map(|(r, _)| r).collect();
+            result.extend(unvectored);
+            result.truncate(limit as usize);
+
+            return Ok(result);
+        }
+
+        // ADR 0041: Hybrid recall.
+        // 1. Lexical recall (unchanged from M2.4).
+        let recall_width = std::cmp::max(200, limit);
+        let lexical_candidates = self.store.search_inbound(chat_jid, Some(query), recall_width, before_ts).await?;
+
+        // 2. Vector recall: brute-force cosine over all scoped vectors.
+        let vector_candidates = self.store.fetch_scoped_vectors(&active_model, chat_jid, before_ts).await?;
+
+        // 3. Merge: union deduplicated by message_id, applying MIN_SCORE filter to vector-only hits.
+        let lexical_set: std::collections::HashSet<String> = lexical_candidates
+            .iter()
+            .map(|r| r.message_id.clone())
+            .collect();
+
+        // Score lexical candidates (they all get kept, regardless of score).
+        let mut scored: Vec<(crate::storage::InboundRow, f32, bool)> = Vec::new(); // (row, score, is_lexical)
+        let mut unvectored_lexical: Vec<crate::storage::InboundRow> = Vec::new();
+
+        for row in lexical_candidates {
+            // Try to find its vector for scoring.
+            if let Some((_, vec)) = vector_candidates.iter().find(|(vr, _)| vr.message_id == row.message_id) {
+                match cosine_similarity(&query_vec, vec) {
+                    Ok(score) => scored.push((row, score, true)), // is_lexical=true
+                    Err(e) => {
+                        tracing::warn!(
+                            "search: cosine failed for lexical candidate {} ({}), keeping without score",
+                            row.message_id,
+                            e
+                        );
+                        unvectored_lexical.push(row);
+                    }
+                }
+            } else {
+                // Lexical candidate with no vector → keep in FTS order.
+                unvectored_lexical.push(row);
+            }
+        }
+
+        // Score vector-only candidates (apply MIN_SCORE filter).
+        for (vrow, vec) in vector_candidates {
+            if !lexical_set.contains(&vrow.message_id) {
+                // Vector-only candidate.
+                match cosine_similarity(&query_vec, &vec) {
+                    Ok(score) => {
+                        if score >= self.semantic_min_score {
+                            scored.push((vrow, score, false)); // is_lexical=false
+                        }
+                        // else: below MIN_SCORE, discard.
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "search: cosine failed for vector-only candidate {} ({}), discarding",
+                            vrow.message_id,
+                            e
+                        );
+                        // Discard: no lexical match, can't compute score.
+                    }
+                }
+            }
+        }
+
+        // Sort scored by cosine descending.
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+        // Assemble final result: scored candidates (vector-ranked), then unvectored lexical in FTS order.
+        let mut result: Vec<crate::storage::InboundRow> = scored.into_iter().map(|(r, _, _)| r).collect();
+        result.extend(unvectored_lexical);
+        result.truncate(limit as usize);
+
+        Ok(result)
+    }
+
+    /// Purge all embeddings for a given model and reclaim disk space (M2.5.2).
+    ///
+    /// Delegates to `store.purge_embeddings`, which deletes all `embeddings` rows for the
+    /// given `model_id` and runs a bounded `PRAGMA incremental_vacuum` loop. Returns
+    /// `{model_id, rows_deleted, bytes_reclaimed}`. If the DB's `auto_vacuum` is not
+    /// INCREMENTAL (the case for DBs where tables existed before the pragma was set),
+    /// space reclamation is a permanent no-op — this method emits a `tracing::warn!` in
+    /// that case so the operator is informed.
+    ///
+    /// Per ADR 0017: purge is explicit (never automatic) and losslessly reapplicable.
+    pub async fn purge_embeddings(&self, model_id: &str) -> anyhow::Result<crate::storage::PurgeEmbeddingsResult> {
+        let result = self.store.purge_embeddings(model_id, &self.db_path).await?;
+
+        if !result.auto_vacuum_incremental {
+            tracing::warn!(
+                model_id = %model_id,
+                rows_deleted = result.rows_deleted,
+                "purge_embeddings: space reclamation is a no-op on this DB (auto_vacuum is not INCREMENTAL). \
+                 This happens when tables existed before the pragma was set (lineage v0 DBs). \
+                 The rows are deleted, but disk space is not reclaimed. \
+                 A one-time full VACUUM (locking) is the only way to reclaim space on such DBs."
+            );
+        }
+
+        Ok(result)
+    }
+
     /// Enqueue a job, wait for the outbound worker to send it, return the WA message ID.
     /// Subscribes to the event bus *before* enqueueing to avoid missing the Sent event.
+    ///
+    /// If no Sent/Failed event arrives within [`SYNC_SEND_WAIT`] the job stays queued (and is
+    /// usually delivered later), so this returns a [`SendTimedOut`] carrying the job_id —
+    /// reachable via `anyhow::Error::downcast_ref` / `chain()` — rather than a plain string.
     async fn enqueue_and_wait(&self, jid: &str, op_kind: crate::outbound::OutboundOpKind, payload_json: &str, payload_blob: Option<Vec<u8>>) -> Result<String> {
         // Subscribe BEFORE enqueue to avoid race with fast worker
         let mut rx = self.event_tx.subscribe();
         let job_id = self.enqueue_op(jid, op_kind, payload_json, payload_blob).await?;
 
-        let timeout = tokio::time::timeout(Duration::from_secs(30), async {
+        let timeout = tokio::time::timeout(SYNC_SEND_WAIT, async {
             loop {
                 match rx.recv().await {
                     Ok(evt) => {
@@ -1277,7 +1933,7 @@ impl WhatsAppBridge {
                 }
             }
         });
-        timeout.await.context("send timed out (30s)")?
+        timeout.await.map_err(|_| SendTimedOut { job_id })?
     }
 
     /// Enqueue an outbound job and wake the worker. Returns the job_id.
@@ -1878,6 +2534,25 @@ impl WhatsAppBridge {
 }
 
 // ---------------------------------------------------------------------------
+// Embedding-drain worker (M2.3 / ADR 0015/0038)
+// ---------------------------------------------------------------------------
+
+/// Independent long-lived embedding-drain worker (M2.3). Wakes on Notify + periodic timer,
+/// fetches pending rows via the set-difference query (M2.2.4), applies kind-gated text-prep
+/// (M2.3.9), batches them to the sidecar, writes vectors in one chunked transaction (M2.3.4).
+///
+/// Resilience (M2.3.5-7/11):
+/// - Transport failure → exponential backoff (cap 60s), rows stay `pending`, no attempt increment.
+/// - After N consecutive failures → Notify-only (stop periodic polling).
+/// - Loading timeout (continuous >60s) → treat as error, count toward same backoff.
+/// - Per-row content rejection → increment in-memory attempt counter, cap 3 → `'failed'`.
+/// - Poison-pill bisection (M2.3.11): K consecutive whole-batch failures of same message-id set →
+///   halve batch, converge to solo so cap-3 can engage.
+#[allow(clippy::too_many_arguments)]
+// M2.3 embedding-drain worker moved to src/embed_drain.rs module (mirrors backfill.rs structure).
+// See crate::embed_drain::run_embedding_drain_worker for the implementation.
+
+// ---------------------------------------------------------------------------
 // Bridge runner — reconnection loop with exponential backoff
 // ---------------------------------------------------------------------------
 
@@ -1895,11 +2570,37 @@ async fn run_bridge(
     send_pacer: Arc<SendPacer>,
     subscribed_presence: Arc<DashSet<String>>,
     outbound_notify: Arc<tokio::sync::Notify>,
+    backfill_notify: Arc<tokio::sync::Notify>,
+    embed_notify: Arc<tokio::sync::Notify>,
     event_tx: tokio::sync::broadcast::Sender<Arc<crate::bridge_events::BridgeEvent>>,
     store: Store,
     group_cache: GroupCacheHandle,
+    embedder_handle: Arc<ParkingMutex<Option<Arc<dyn crate::embedder::Embedder>>>>,
+    semantic_cooldown: Arc<crate::embed_drain::SemanticCooldown>,
 ) -> Result<()> {
     info!("WhatsApp bridge starting");
+
+    // Construct embedder (M2.3.10): exactly ONE shared instance. Non-fatal construction
+    // per M2.1.4 — absent/broken → None → drain worker not spawned (M2.3.3).
+    use crate::embedder::Embedder as EmbedderTrait;
+    let embedder: Option<Arc<dyn crate::embedder::Embedder>> = match crate::embedder::StdioEmbedder::from_env().await {
+        Ok(e) => {
+            let model_id = EmbedderTrait::model_info(&e).model_id.clone();
+            let dim = EmbedderTrait::model_info(&e).dim;
+            let emb: Arc<dyn crate::embedder::Embedder> = Arc::new(e);
+            info!(model = %model_id, dim = dim, "embedder configured");
+            Some(emb)
+        }
+        Err(e) => {
+            debug!(error = %e, "no embedder configured or construction failed (non-fatal; semantic search disabled)");
+            None
+        }
+    };
+
+    // Populate the embedder handle so active_model_id() can access it (M2.3.8 circuit breaker).
+    if let Some(ref emb) = embedder {
+        *embedder_handle.lock() = Some(emb.clone());
+    }
 
     // Recover any messages stuck in 'inflight' from a previous crash
     match store.requeue_stale_inflight(60).await {
@@ -1961,11 +2662,13 @@ async fn run_bridge(
         });
     }
 
-    // Spawn periodic prune task
+    // Spawn periodic prune task (+ storage-growth watchdog, ADR 0013)
     {
         let prune_store = store.clone();
         let prune_cancel = cancel.clone();
         let prune_interval = config.prune_interval_secs;
+        let prune_db_path = config.db_path.clone();
+        let prune_event_tx = event_tx.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(prune_interval));
             interval.tick().await; // skip immediate first tick
@@ -1973,18 +2676,140 @@ async fn run_bridge(
                 tokio::select! {
                     _ = interval.tick() => {
                         // Prune sent/failed messages older than 24 hours
-                        match prune_store.prune_old_data(86400, 30 * 86400).await {
+                        match prune_store.prune_old_data(86400).await {
                             Ok(stats) => {
-                                if stats.sent_deleted > 0 || stats.inbound_deleted > 0 {
-                                    info!(sent = stats.sent_deleted, inbound = stats.inbound_deleted, "database pruned");
+                                if stats.sent_deleted > 0 {
+                                    info!(sent = stats.sent_deleted, "database pruned");
                                 }
                             }
                             Err(e) => warn!(error = %e, "database prune failed"),
+                        }
+
+                        // Storage-growth watchdog (ADR 0013): measure footprint; compare to persisted
+                        // baseline; ≥50% growth → WARN + SSE StorageAlert + reset baseline.
+                        match prune_store.storage_footprint(&prune_db_path).await {
+                            Ok(current) => {
+                                let baseline: u64 = prune_store
+                                    .get_metadata("watchdog_last_alerted_size")
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|s| s.parse().ok())
+                                    .unwrap_or(0);
+                                match crate::storage::watchdog_should_alert(current, baseline) {
+                                    Some(growth_pct) => {
+                                        warn!(
+                                            current_bytes = current,
+                                            baseline_bytes = baseline,
+                                            growth_pct,
+                                            "storage growth alert: DB footprint grew ≥50% vs baseline"
+                                        );
+                                        // Reset baseline FIRST; only emit SSE if reset succeeded.
+                                        // If reset fails, skip the emit — the alert will naturally
+                                        // retry on the next tick once the write succeeds.
+                                        match prune_store
+                                            .set_metadata("watchdog_last_alerted_size", &current.to_string())
+                                            .await
+                                        {
+                                            Ok(()) => {
+                                                let _ = prune_event_tx.send(Arc::new(
+                                                    crate::bridge_events::BridgeEvent::StorageAlert(
+                                                        crate::bridge_events::StorageAlertEvent {
+                                                            current_bytes: current,
+                                                            baseline_bytes: baseline,
+                                                            growth_pct,
+                                                        },
+                                                    ),
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                warn!(error = %e, "watchdog: failed to reset baseline; skipping SSE emit");
+                                            }
+                                        }
+                                    }
+                                    None if baseline == 0 => {
+                                        // Absent/zero baseline — seed it silently (shouldn't happen
+                                        // on a migrated DB, but guard against test/fresh-DB edge case).
+                                        if let Err(e) = prune_store
+                                            .set_metadata("watchdog_last_alerted_size", &current.to_string())
+                                            .await
+                                        {
+                                            warn!(error = %e, "watchdog: failed to seed baseline");
+                                        }
+                                    }
+                                    None => {} // below threshold — nothing to do
+                                }
+                            }
+                            Err(e) => warn!(error = %e, "storage watchdog: footprint measurement failed"),
                         }
                     }
                     _ = prune_cancel.cancelled() => break,
                 }
             }
+        });
+    }
+
+    // Spawn backfill worker (Wave B2b) — connects the already-built process_job / run_worker_loop
+    // to the live WhatsApp client via LiveHistorySource + LiveBatchSink + HistoryCorrelator.
+    // `backfill_notify` is passed in from `start()` so the API handler and the worker share
+    // the same Notify handle.
+    let correlator = Arc::new(crate::backfill::HistoryCorrelator::new());
+    {
+        let bf_source = Arc::new(LiveHistorySource::new(
+            client_handle.clone(),
+            correlator.clone(),
+            store.clone(),
+        ));
+        let bf_sink = Arc::new(LiveBatchSink::new(store.clone(), embed_notify.clone()));
+        let bf_store = store.clone();
+        let bf_notify = backfill_notify.clone();
+        let bf_cancel = cancel.clone();
+        let bf_pacer = crate::backfill::BackfillPacer {
+            base_delay: Duration::from_secs(config.backfill_interval_secs),
+            jitter_frac: config.backfill_jitter_frac,
+        };
+        let bf_batch_size = config.backfill_batch_size;
+        let bf_backstop = config.backfill_backstop;
+        let bf_event_tx = event_tx.clone();
+        tokio::spawn(crate::backfill::run_worker_loop(
+            bf_source,
+            bf_sink,
+            bf_store,
+            bf_pacer,
+            bf_batch_size,
+            bf_backstop,
+            bf_notify,
+            bf_cancel,
+            Some(bf_event_tx),
+        ));
+    }
+
+    // Spawn embedding-drain worker (M2.3) — independent long-lived task, NOT in run_bot_session.
+    // No embedder configured → don't spawn (M2.3.3 / ADR 0015 B3 "don't spawn" hardening).
+    if let Some(emb) = embedder {
+        let drain_store = store.clone();
+        let drain_notify = embed_notify.clone();
+        let drain_cancel = cancel.clone();
+        let drain_interval = Duration::from_secs(config.embedder_drain_interval_secs);
+        let drain_batch_size = config.embedder_batch_size;
+        let drain_backoff_cap = Duration::from_secs(config.embedder_backoff_cap_secs);
+        let drain_loading_timeout = Duration::from_secs(config.embedder_loading_timeout_secs);
+        let drain_failure_threshold = config.embedder_failure_threshold;
+        let drain_cooldown = semantic_cooldown.clone();
+        tokio::spawn(async move {
+            crate::embed_drain::run_embedding_drain_worker(
+                emb,
+                drain_store,
+                drain_notify,
+                drain_cancel,
+                drain_interval,
+                drain_batch_size,
+                drain_backoff_cap,
+                drain_loading_timeout,
+                drain_failure_threshold,
+                drain_cooldown,
+            )
+            .await;
         });
     }
 
@@ -2022,8 +2847,10 @@ async fn run_bridge(
             &send_pacer,
             &subscribed_presence,
             &outbound_notify,
+            &embed_notify,
             &event_tx,
             &group_cache,
+            &correlator,
         )
         .await;
 
@@ -2126,8 +2953,10 @@ async fn run_bot_session(
     send_pacer: &Arc<SendPacer>,
     subscribed_presence: &Arc<DashSet<String>>,
     outbound_notify: &Arc<tokio::sync::Notify>,
+    embed_notify: &Arc<tokio::sync::Notify>,
     event_tx: &tokio::sync::broadcast::Sender<Arc<crate::bridge_events::BridgeEvent>>,
     group_cache: &GroupCacheHandle,
+    correlator: &Arc<crate::backfill::HistoryCorrelator>,
 ) -> Result<SessionAction> {
     // Clear stale handle from previous session
     set_client_handle(client_handle, None);
@@ -2154,14 +2983,17 @@ async fn run_bot_session(
     let metrics_for_events = metrics.clone();
     let msg_cache_for_events = msg_cache.clone();
     let sub_pres_for_events = subscribed_presence.clone();
+    let embed_notify_for_events = embed_notify.clone();
     let event_tx_for_events = event_tx.clone();
     let gc_for_events = group_cache.clone();
+    let correlator_for_events = correlator.clone();
+    let store_pairing_history = config.store_pairing_history;
     // Track previous QR terminal height for in-place overwrite on refresh
     let prev_qr_lines = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     // Build the Bot
     let mut builder = Bot::builder()
-        .with_backend(Arc::new(store.clone()))
+        .with_backend(store.clone())
         .with_transport_factory(TokioWebSocketTransportFactory::new())
         .with_http_client(UreqHttpClient::new())
         .with_runtime(whatsapp_rust::TokioRuntime)
@@ -2183,24 +3015,59 @@ async fn run_bot_session(
             let met = metrics_for_events.clone();
             let mc = msg_cache_for_events.clone();
             let spres = sub_pres_for_events.clone();
+            let emb_notify = embed_notify_for_events.clone();
             let etx = event_tx_for_events.clone();
             let gc = gc_for_events.clone();
+            let corr = correlator_for_events.clone();
             async move {
-                handle_event(event, client, &ch, &itx, &stx, &qtx, &store, &sr, &srr, auto_mark_read, &allowed, &dedup, &bid, &dl_sem, &rr, &ptx, &pql, &met, &mc, &spres, &etx, &gc)
+                let event_owned = (*event).clone();
+                handle_event(event_owned, client, &ch, &itx, &stx, &qtx, &store, &sr, &srr, auto_mark_read, &allowed, &dedup, &bid, &dl_sem, &rr, &ptx, &pql, &met, &mc, &spres, &emb_notify, &etx, &gc, &corr, store_pairing_history)
                     .await;
             }
         });
 
-    // Skip history sync to avoid the "deaf client" bug (Issue #125)
+    // Honor skip_history_sync (default false = ON). History sync delivers the
+    // trusted-contact tokens WhatsApp requires for 1:1 DMs; see ADR 0037. The legacy
+    // "deaf client" concern (Issue #125) is obsolete on current wa-rs (dedicated worker).
     if config.skip_history_sync {
         builder = builder.skip_history_sync();
     }
 
-    // Set device name shown in WhatsApp's "Linked Devices" list
+    // Device name shown in WhatsApp's "Linked Devices" list — resolve it BEFORE building
+    // the bot. The name only takes effect while pairing a new device (wa-rs's login
+    // payload for an already-paired device never resends `device_props`), so once paired
+    // the name saved under the `device_name` metadata key at pairing time wins over the
+    // configured/env value. See `resolve_device_name` for the four cases.
+    let paired = match store.is_paired().await {
+        Ok(p) => p,
+        Err(e) => {
+            warn!(error = %e, "failed to determine pairing status; assuming not paired");
+            false
+        }
+    };
+    let stored_device_name = match store.get_metadata("device_name").await {
+        Ok(v) => v,
+        Err(e) => {
+            warn!(error = %e, "failed to read saved device_name metadata");
+            None
+        }
+    };
+    let (effective_device_name, name_to_persist) =
+        resolve_device_name(paired, stored_device_name.as_deref(), &config.device_name);
+    match &name_to_persist {
+        Some(name) => {
+            if let Err(e) = store.set_metadata("device_name", name).await {
+                warn!(error = %e, "failed to persist device_name metadata");
+            }
+        }
+        None => {
+            debug!(device_name = %effective_device_name, "using device_name saved at a prior pairing; ignoring configured/env value");
+        }
+    }
+
+    use wacore::store::device::DevicePropsOverride;
     builder = builder.with_device_props(
-        Some(config.device_name.clone()),
-        None,
-        None,
+        DevicePropsOverride::new().with_os(effective_device_name)
     );
 
     if let Some(ref phone) = config.pair_phone {
@@ -2212,28 +3079,21 @@ async fn run_bot_session(
         });
     }
 
-    let mut bot = builder
+    let bot = builder
         .build()
         .await
         .context("failed to build WhatsApp bot")?;
-    let bot_task = bot.run().await.context("failed to start WhatsApp bot")?;
+    let bot_handle = bot.spawn();
 
     // Run bot + outbound handler + cancellation in parallel
     tokio::select! {
-        result = bot_task => {
-            match result {
-                Ok(()) => {
-                    if stream_replaced.load(Ordering::Relaxed) {
-                        Ok(SessionAction::StreamReplaced)
-                    } else if stop_reconnect.load(Ordering::Relaxed) {
-                        Ok(SessionAction::Stop)
-                    } else {
-                        Ok(SessionAction::Retry)
-                    }
-                }
-                Err(e) => {
-                    Err(anyhow::anyhow!("WhatsApp bot task join error: {e}"))
-                }
+        _ = bot_handle => {
+            if stream_replaced.load(Ordering::Relaxed) {
+                Ok(SessionAction::StreamReplaced)
+            } else if stop_reconnect.load(Ordering::Relaxed) {
+                Ok(SessionAction::Stop)
+            } else {
+                Ok(SessionAction::Retry)
             }
         }
         _ = handle_outbound(&client_handle, cancel, store, config.max_outbound_retries, metrics, send_pacer, outbound_notify, event_tx) => {
@@ -2303,6 +3163,148 @@ async fn run_bot_session(
 // Event handling — expanded from 5 to 12+ event types
 // ---------------------------------------------------------------------------
 
+/// Whether the sender allowlist (`WHATSAPP_ALLOWED`, `BridgeConfig.allowed_numbers`) drops a live
+/// message: the list is not empty, the message is not our own, and neither the resolved sender
+/// nor the phone of the resolved chat JID is on it. (Both are checked, since LID resolution may
+/// succeed for one but not the other.)
+fn allowlist_drops(allowed_numbers: &[String], is_from_me: bool, sender: &str, chat_jid: &str) -> bool {
+    !allowed_numbers.is_empty()
+        && !is_from_me
+        && !allowed_numbers.iter().any(|n| n == sender)
+        && !allowed_numbers
+            .iter()
+            .any(|n| chat_jid.strip_suffix("@s.whatsapp.net").is_some_and(|pn| pn == n))
+}
+
+/// Where an inbound row is: the chat, the sender, the message ID, the event's time and `from_me`.
+struct InboundKey<'a> {
+    jid: &'a str,
+    sender: &'a str,
+    id: &'a str,
+    timestamp: i64,
+    from_me: bool,
+}
+
+/// How [`persist_inbound`] writes a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InboundWrite {
+    /// A message that passed the allowlist: `insert_message_if_new`, source `live`, under its ID.
+    Message,
+    /// The revoke of a message the allowlist dropped (the content must be a revoke): the same row
+    /// through `Store::insert_revoke_tombstone`, which files it under `tombstone:<id>` and skips
+    /// an identical revoke row.
+    RevokeTombstone,
+}
+
+/// Write the history row of an inbound message: its content kind, its display text as the body and
+/// the write-time `embed_status` classification (ADR 0016/0038) come from the `content`, here and
+/// nowhere else, so every path stores the same row for the same content. `Ok(true)` when a row was
+/// written, `Ok(false)` when the insert was ignored (an ID or, for a tombstone, an identical row
+/// already stored).
+///
+/// The text of the classification is discarded (Option C, ADR 0038); callers wake the embedding
+/// drain worker themselves when `content.embed_status()` is `"pending"`.
+async fn persist_inbound(
+    store: &Store,
+    key: &InboundKey<'_>,
+    content: &InboundContent,
+    write: InboundWrite,
+) -> std::result::Result<bool, wacore::store::error::StoreError> {
+    let body = content.display_text();
+    let embed_status = content.embed_status();
+    match write {
+        InboundWrite::Message => {
+            let body_opt = if body.is_empty() { None } else { Some(body.as_str()) };
+            store
+                .insert_message_if_new(
+                    key.jid, key.sender, key.id, content.kind(), body_opt, key.timestamp, key.from_me, "live", embed_status,
+                )
+                .await
+        }
+        InboundWrite::RevokeTombstone => {
+            debug_assert_eq!(content.kind(), "revoke", "only a revoke is stored as a tombstone");
+            store
+                .insert_revoke_tombstone(key.jid, key.sender, key.id, &body, key.timestamp, key.from_me, embed_status)
+                .await
+        }
+    }
+}
+
+/// Whether `id` looks like a message ID: not empty, at most 128 bytes, only `A-Z a-z 0-9 . _ = + -`.
+/// The ID of a message from a sender the allowlist excludes goes into the stored text, which is
+/// searchable, so only this much of it is accepted.
+fn is_plausible_message_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'=' | b'+' | b'-'))
+}
+
+/// What [`store_revoke_tombstone`] did with a message the allowlist dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tombstone {
+    /// Not a sender revoke: nothing stored.
+    NotARevoke,
+    /// The revoke's target ID or the message's own ID does not look like a message ID: nothing
+    /// stored (the judgement fails open).
+    ImplausibleId,
+    /// The revoke row was written.
+    Stored,
+    /// Nothing added: this stanza ID or an identical revoke row (chat, sender, target) was already stored.
+    AlreadyStored,
+    /// The write failed.
+    Failed,
+}
+
+impl Tombstone {
+    /// The value of the `revoke_row` field of the drop log line.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NotARevoke => "not_a_revoke",
+            Self::ImplausibleId => "implausible_id",
+            Self::Stored => "stored",
+            Self::AlreadyStored => "already_stored",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// What is kept of a message the allowlist drops: when it is a sender revoke whose IDs look like
+/// message IDs ([`is_plausible_message_id`], for the target and for the message), its revoke row,
+/// the row a revoke that passed the allowlist gets (`persist_inbound`: the content kind `revoke`,
+/// the label `[deleted <target id>]`, the resolved sender and chat, the event's time), filed under
+/// `tombstone:<id>` and not repeated when an identical one is stored (`InboundWrite::RevokeTombstone`).
+/// Any other message stores nothing.
+///
+/// Nothing else happens: no event, no inbound dispatch, no read receipt, no reply, no download.
+/// The function takes only the store, so it has nothing to do any of those with. The row is never
+/// from our own message: the allowlist does not drop those.
+async fn store_revoke_tombstone(
+    store: &Store,
+    msg: &wa::Message,
+    chat_jid: &str,
+    sender: &str,
+    id: &str,
+    timestamp: i64,
+) -> Tombstone {
+    let Some(target_id) = sender_revoke_target(msg) else {
+        return Tombstone::NotARevoke;
+    };
+    if !is_plausible_message_id(&target_id) || !is_plausible_message_id(id) {
+        debug!("revoke from a non-allowed sender has an ID that does not look like a message ID; not stored");
+        return Tombstone::ImplausibleId;
+    }
+    let content = InboundContent::Revoke { target_id };
+    let key = InboundKey { jid: chat_jid, sender, id, timestamp, from_me: false };
+    match persist_inbound(store, &key, &content, InboundWrite::RevokeTombstone).await {
+        Ok(true) => Tombstone::Stored,
+        Ok(false) => Tombstone::AlreadyStored,
+        Err(e) => {
+            warn!(error = %e, "failed to store the revoke row of a message from a non-allowed sender");
+            Tombstone::Failed
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_event(
     event: Event,
@@ -2325,8 +3327,11 @@ async fn handle_event(
     metrics: &Arc<BridgeMetrics>,
     msg_cache: &MsgCache,
     subscribed_presence: &Arc<DashSet<String>>,
+    embed_notify: &Arc<tokio::sync::Notify>,
     event_tx: &tokio::sync::broadcast::Sender<Arc<crate::bridge_events::BridgeEvent>>,
     group_cache: &GroupCacheHandle,
+    correlator: &Arc<crate::backfill::HistoryCorrelator>,
+    store_pairing_history: bool,
 ) {
     match event {
         Event::PairingQrCode { code, .. } => {
@@ -2425,23 +3430,45 @@ async fn handle_event(
 
             // Normalize DM chat JID: resolve @lid → @s.whatsapp.net so downstream
             // consumers (e.g. Habb) see a consistent identity for each contact.
-            // Groups are never LID-based so only DMs need resolution.
+            // Groups are never LID-based so only DMs need resolution. An own message never
+            // keys its chat with the sender's alt (the account's own number): see
+            // `resolve_live_chat_jid`.
             let chat_jid_raw = info.source.chat.to_string();
-            let chat_jid = resolve_chat_jid(&chat_jid_raw, sender_alt, store).await;
+            let chat_jid = resolve_live_chat_jid(
+                &chat_jid_raw,
+                sender_alt,
+                info.source.is_from_me,
+                client.get_lid().as_ref(),
+                client.get_pn().as_ref(),
+                store,
+            )
+            .await;
 
             // Allowlist filter: skip messages from numbers not on the list.
             // Check both the resolved sender AND the resolved chat JID phone,
             // since LID resolution may succeed for one but not the other.
-            if !allowed_numbers.is_empty()
-                && !info.source.is_from_me
-                && !allowed_numbers.iter().any(|n| n == &sender)
-                && !allowed_numbers.iter().any(|n| {
-                    // Also match if chat JID resolved to a phone-based JID
-                    chat_jid.strip_suffix("@s.whatsapp.net").is_some_and(|pn| pn == n)
-                })
-            {
-                dedup.mark_done(&info.id);
-                info!(sender = %sender, raw = %sender_raw, chat = %chat_jid, "message from non-allowed sender, skipping");
+            if allowlist_drops(allowed_numbers, info.source.is_from_me, &sender, &chat_jid) {
+                // The one thing kept of a dropped message is the row of a sender revoke (media
+                // design §5.5): history stores that sender's media whatever the list says, and
+                // `is_revoked` can only see the revoke if its row is stored. Nothing else happens
+                // to it (`store_revoke_tombstone` has no channel, client or receipt to use).
+                let tombstone = store_revoke_tombstone(
+                    store,
+                    &msg,
+                    &chat_jid,
+                    &sender,
+                    &info.id,
+                    info.timestamp.timestamp(),
+                )
+                .await;
+                if tombstone == Tombstone::Failed {
+                    // As after a transient extraction failure: a redelivery of this message can
+                    // retry the write (the revoke judgement fails open meanwhile).
+                    dedup.remove(&info.id);
+                } else {
+                    dedup.mark_done(&info.id);
+                }
+                info!(sender = %sender, raw = %sender_raw, chat = %chat_jid, revoke_row = tombstone.as_str(), "message from non-allowed sender, skipping");
                 return;
             }
 
@@ -2514,14 +3541,32 @@ async fn handle_event(
                         flags: ctx_meta.flags,
                     };
 
-                    // Persist to history table for search/context
-                    let body_text = inbound.content.display_text();
-                    let body_opt = if body_text.is_empty() { None } else { Some(body_text.as_str()) };
-                    if let Err(e) = store.insert_inbound(
-                        &inbound.jid, &inbound.sender, &inbound.id,
-                        inbound.content.kind(), body_opt, inbound.timestamp,
-                    ).await {
+                    // Persist to history table for search/context (`persist_inbound`: the body is
+                    // the content's `display_text()`).
+                    // M2.2.2: write-time embeddable-text classification (ADR 0016) from the
+                    // InboundContent in hand — `embed_status()` wraps `embeddable_text()` (bare
+                    // NL, distinct from the decorated `display_text()`); the text itself is
+                    // discarded here (Option C, ADR 0038) — only pending/skipped classification matters.
+                    // M2.2.3 (F-C part 2, ADR 0038): the pre-M2 backlog (every row migrated before
+                    // this classifier existed) is tolerated as-is, not reclassified — the raw
+                    // `wa::Message` needed to recover a clean caption/body from the decorated
+                    // `body_text` isn't retained, so a perfect backfill reclassify isn't possible;
+                    // backlog volume is small and stray non-NL text is bounded by the M2.3 3-attempt
+                    // cap. No migration/backfill script is added for this.
+                    let embed_status = inbound.content.embed_status();
+                    let key = InboundKey {
+                        jid: &inbound.jid,
+                        sender: &inbound.sender,
+                        id: &inbound.id,
+                        timestamp: inbound.timestamp,
+                        from_me: inbound.is_from_me,
+                    };
+                    if let Err(e) = persist_inbound(store, &key, &inbound.content, InboundWrite::Message).await {
                         debug!(error = %e, "failed to insert inbound history (may be duplicate)");
+                    }
+                    // M2.3.2: fire embed_notify when a row lands 'pending' to wake the drain worker.
+                    if embed_status == "pending" {
+                        embed_notify.notify_one();
                     }
 
                     let inbound_arc = Arc::new(inbound.clone());
@@ -2812,14 +3857,8 @@ async fn handle_event(
             // Invalidate cache so next query fetches fresh data
             group_cache.lock().invalidate(&update.group_jid.to_string());
         }
-        Event::JoinedGroup(lazy) => {
-            if let Some(conv) = lazy.get() {
-                info!(group = %conv.id, "joined new group");
-                group_cache.lock().invalidate(&conv.id);
-            } else {
-                info!("joined new group (could not decode conversation)");
-            }
-        }
+        // Event::JoinedGroup removed in wa-rs v0.6.0 — low-stakes: group cache
+        // will lazily refresh on next access; no correctness break.
         Event::DeleteChatUpdate(update) => {
             let jid = update.jid.to_string();
             info!(chat = %jid, "chat deleted — removing inbound history");
@@ -2874,16 +3913,43 @@ async fn handle_event(
             debug!(jid = %update.jid, "chat mute state changed");
         }
         Event::ArchiveUpdate(update) => {
-            debug!(jid = %update.jid, "chat archive state changed");
+            let action = if update.action.archived == Some(true) { "archive" } else { "unarchive" };
+            log_message_range(action, &update.jid, update.action.message_range.as_ref(), update.from_full_sync);
+            seed_anchor_from_message_range(store, &update.jid, update.action.message_range.as_ref(), action).await;
         }
         Event::StarUpdate(_) => {
             debug!("message star state changed");
         }
         Event::MarkChatAsReadUpdate(update) => {
-            debug!(jid = %update.jid, "chat marked as read/unread");
+            let action = if update.action.read == Some(true) { "mark_read" } else { "mark_unread" };
+            log_message_range(action, &update.jid, update.action.message_range.as_ref(), update.from_full_sync);
+            seed_anchor_from_message_range(store, &update.jid, update.action.message_range.as_ref(), action).await;
         }
-        Event::HistorySync(_) => {
-            debug!("history sync chunk received (ignored — skip_history_sync active)");
+        Event::HistorySync(lazy) => {
+            // Copy the session-id to an owned String before moving `lazy` into fulfill,
+            // to satisfy borrow checker (peer_data_request_session_id borrows lazy).
+            let sid_owned: Option<String> = lazy.peer_data_request_session_id().map(|s| s.to_owned());
+            let unmatched = match sid_owned {
+                Some(sid) => {
+                    // `fulfill` consumes the chunk and drops it when nobody is waiting any more
+                    // (the 180 s wait is over), so keep a spare for that late answer. A clone
+                    // shares the compressed payload and carries no decode cache: cheap.
+                    let spare = lazy.clone();
+                    if correlator.fulfill(&sid, lazy) {
+                        debug!("on-demand history sync routed to backfill worker");
+                        None
+                    } else {
+                        Some(spare)
+                    }
+                }
+                None => Some(lazy),
+            };
+            // Unmatched: the package the phone sends at pairing (ADR 0037, no session-id), or a
+            // late on-demand answer. Stored best-effort in a spawned task; never fails the event
+            // (ADR 0048).
+            if let Some(chunk) = unmatched {
+                spawn_store_unmatched_history(chunk, store, embed_notify, store_pairing_history);
+            }
         }
         Event::OfflineSyncPreview(_) => {
             debug!("offline sync preview received");
@@ -2897,6 +3963,18 @@ async fn handle_event(
         Event::NewsletterLiveUpdate(update) => {
             debug!(newsletter = %update.newsletter_jid, messages = update.messages.len(), "newsletter live update");
         }
+        Event::IncomingCall(call) => {
+            debug!(from = %call.from, "incoming call");
+        }
+        Event::IdentityChange(change) => {
+            debug!(user = %change.user, "identity change detected");
+        }
+        Event::RawNode(_) => {
+            debug!("raw node received");
+        }
+        Event::MexNotification(_) => {
+            debug!("mex notification received");
+        }
 
         // Catch-all for future variants we haven't mapped yet
         #[allow(unreachable_patterns)]
@@ -2906,35 +3984,157 @@ async fn handle_event(
     }
 }
 
+/// Log what an archive or read-state sync says about the chat's last messages.
+/// The phone fills `messageRange` with the chat's last message key (seen 2026-10-21 on an
+/// archive/unarchive), so such a key can anchor a history fetch for a chat that has no
+/// stored message: `seed_anchor_from_message_range` (called right after this) does that.
+/// Logs counts and timestamps only, never message ids or text.
+fn log_message_range(
+    action: &str,
+    jid: &Jid,
+    range: Option<&wa::sync_action_value::SyncActionMessageRange>,
+    from_full_sync: bool,
+) {
+    let messages = range.map_or(&[][..], |r| r.messages.as_slice());
+    let keys_with_id = messages.iter().filter(|m| m.key.as_ref().is_some_and(|k| k.id.is_some())).count();
+    debug!(
+        %jid,
+        action,
+        from_full_sync,
+        has_range = range.is_some(),
+        messages = messages.len(),
+        keys_with_id,
+        last_message_ts = range.and_then(|r| r.last_message_timestamp),
+        newest_key_ts = messages.iter().filter_map(|m| m.timestamp).max(),
+        "chat state synced",
+    );
+}
+
+/// A chat's last message as an archive or read-state sync reports it: what a history fetch
+/// needs as its anchor.
+#[derive(Debug, PartialEq, Eq)]
+struct RangeAnchor<'a> {
+    id: &'a str,
+    from_me: bool,
+    /// Unix seconds, the proto's unit (the cursor stores milliseconds).
+    timestamp_secs: i64,
+}
+
+/// The newest message of a sync action's range that can anchor a fetch: a key with a
+/// non-empty id and a positive timestamp. Entries without either are skipped. On equal
+/// timestamps the first one wins.
+fn newest_anchor_in_range(
+    range: Option<&wa::sync_action_value::SyncActionMessageRange>,
+) -> Option<RangeAnchor<'_>> {
+    range?
+        .messages
+        .iter()
+        .filter_map(|m| {
+            let key = m.key.as_ref()?;
+            let id = key.id.as_deref().filter(|id| !id.is_empty())?;
+            let timestamp_secs = m.timestamp.filter(|&ts| ts > 0)?;
+            Some(RangeAnchor { id, from_me: key.from_me.unwrap_or(false), timestamp_secs })
+        })
+        .reduce(|best, next| if next.timestamp_secs > best.timestamp_secs { next } else { best })
+}
+
+/// Seed the fetch anchor of a chat that has none from an archive or read-state sync.
+///
+/// The phone ignores a history request without a real message key, so a chat with no stored
+/// message could not be fetched at all. Such a sync carries the chat's last message key, which
+/// is enough: it becomes the cursor's anchor ("older than this message"). Best-effort: any
+/// error is logged as a WARN and never fails event handling.
+///
+/// The chat is keyed like live inbound messages (`resolve_chat_jid`: an `@lid` DM becomes the
+/// phone JID when the mapping is known; groups and phone JIDs pass through), so the cursor
+/// lands under the JID the chat's messages are stored under. Nothing is written unless the
+/// chat has no usable anchor; see `seed_cursor_if_no_anchor`.
+async fn seed_anchor_from_message_range(
+    store: &Store,
+    jid: &Jid,
+    range: Option<&wa::sync_action_value::SyncActionMessageRange>,
+    action: &str,
+) {
+    let Some(anchor) = newest_anchor_in_range(range) else {
+        return;
+    };
+    let chat_jid = resolve_chat_jid(&jid.to_string(), None, store).await;
+    match seed_cursor_if_no_anchor(store, &chat_jid, &anchor).await {
+        Ok(true) => info!(
+            %chat_jid,
+            action,
+            anchor_ts_ms = anchor.timestamp_secs.saturating_mul(1000),
+            "seeded the fetch anchor from a chat state sync",
+        ),
+        Ok(false) => {}
+        Err(e) => warn!(
+            %chat_jid,
+            action,
+            error = %format!("{e:#}"),
+            "could not seed the fetch anchor from a chat state sync",
+        ),
+    }
+}
+
+/// Write `anchor` as the cursor of `chat_jid` only if the chat has no way to start a fetch:
+/// the cursor is not exhausted, has no usable anchor, and the chat has no stored message
+/// (`resolve_anchor` finds `NoAnchor`). Returns whether it wrote. A usable cursor, a stored
+/// message or an exhausted chat is never touched.
+async fn seed_cursor_if_no_anchor(
+    store: &Store,
+    chat_jid: &str,
+    anchor: &RangeAnchor<'_>,
+) -> Result<bool> {
+    use crate::backfill::{resolve_anchor, AnchorResolution};
+
+    let cursor = store
+        .get_backfill_cursor(chat_jid)
+        .await
+        .context("get_backfill_cursor failed")?;
+    if cursor.as_ref().is_some_and(|c| c.exhausted) {
+        return Ok(false);
+    }
+    if resolve_anchor(store, chat_jid, cursor.as_ref()).await? != AnchorResolution::NoAnchor {
+        return Ok(false);
+    }
+    store
+        .upsert_backfill_cursor(
+            chat_jid,
+            Some(anchor.id),
+            Some(anchor.from_me),
+            Some(anchor.timestamp_secs.saturating_mul(1000)),
+            true,
+            false,
+            None,
+        )
+        .await
+        .context("upsert_backfill_cursor failed")?;
+    Ok(true)
+}
+
 // ---------------------------------------------------------------------------
 // Inbound content extraction
 // ---------------------------------------------------------------------------
 
+/// The message one wrapper level down: the ephemeral wrapper's, else a view-once wrapper's (the
+/// extractor's wrappers, in its order).
+fn wrapped_inner(msg: &wa::Message) -> Option<&wa::Message> {
+    msg.ephemeral_message
+        .as_ref()
+        .and_then(|w| w.message.as_deref())
+        .or_else(|| msg.view_once_message.as_ref().and_then(|w| w.message.as_deref()))
+        .or_else(|| msg.view_once_message_v2.as_ref().and_then(|w| w.message.as_deref()))
+        .or_else(|| msg.view_once_message_v2_extension.as_ref().and_then(|w| w.message.as_deref()))
+}
+
 /// Unwrap ephemeral/view-once wrappers to reach the inner leaf message.
 /// Returns a reference to the innermost message (or the original if not wrapped).
 fn unwrap_to_inner(msg: &wa::Message) -> &wa::Message {
-    // ephemeral_message wraps the actual content
-    if let Some(ref eph) = msg.ephemeral_message {
-        if let Some(ref inner) = eph.message {
-            return unwrap_to_inner(inner);
-        }
+    let mut current = msg;
+    while let Some(inner) = wrapped_inner(current) {
+        current = inner;
     }
-    if let Some(ref vo) = msg.view_once_message {
-        if let Some(ref inner) = vo.message {
-            return unwrap_to_inner(inner);
-        }
-    }
-    if let Some(ref vo2) = msg.view_once_message_v2 {
-        if let Some(ref inner) = vo2.message {
-            return unwrap_to_inner(inner);
-        }
-    }
-    if let Some(ref vo2_ext) = msg.view_once_message_v2_extension {
-        if let Some(ref inner) = vo2_ext.message {
-            return unwrap_to_inner(inner);
-        }
-    }
-    msg
+    current
 }
 
 /// Extract reply context (stanza_id, participant, quoted text) from any message variant.
@@ -3003,7 +4203,273 @@ fn extract_context_meta(msg: &wa::Message) -> ContextMeta {
 /// Maximum recursion depth for unwrapping ephemeral/view-once wrappers.
 const MAX_EXTRACT_DEPTH: u8 = 3;
 
-/// Try to extract structured content from an inbound message.
+/// Whether `path` is safe to append to a media host in a download URL.
+///
+/// wa-rs builds the live-ingest download URL as `https://{host}{direct_path}?auth=...&token=...`
+/// from the sender's `direct_path`, with no check (wacore `download.rs`, pinned rev). A path that
+/// does not start with `/` (`@other.example/x`), starts with `//`, or carries `@` or `\`
+/// (userinfo and authority confusion) or `#` (fragment) can send the request, with the media
+/// auth token, to another host.
+///
+/// Accepted: one leading `/`, then printable ASCII without spaces, none of `@`, `\`, `#`. A real
+/// WhatsApp path with its query string (`/v/t62.7117-24/...?ccb=11-4&oh=...&oe=...`) passes.
+pub(crate) fn direct_path_is_safe(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.starts_with("//")
+        && path.chars().all(|c| c.is_ascii_graphic() && !matches!(c, '@' | '\\' | '#'))
+}
+
+/// Why wa-rs must not build a download request for `media`, if so. The reason is a fixed text:
+/// it never contains the sender's path or URL, so it is safe to log.
+///
+/// Refused: a `static_url` (wa-rs requests it as-is, a sender-chosen URL to any host; it is meant
+/// for newsletter media), and a `direct_path` that is missing (wa-rs would only fail, after a
+/// media-connection round trip) or not `direct_path_is_safe`.
+fn unsafe_media_location(media: &dyn Downloadable) -> Option<&'static str> {
+    if media.static_url().is_some() {
+        Some("it carries a sender-supplied URL")
+    } else if media.direct_path().is_some_and(direct_path_is_safe) {
+        None
+    } else {
+        Some("its direct path is missing or malformed")
+    }
+}
+
+/// What a media reference keeps that `Downloadable` does not give: from the media message itself.
+#[derive(Clone, Copy, Default)]
+struct MediaExtra<'a> {
+    /// A document's raw file name (`None` for other media and for a document without one).
+    file_name: Option<&'a str>,
+    /// The message's `mediaKeyTimestamp` (when the media key was made, seconds).
+    media_key_timestamp: Option<i64>,
+}
+
+impl MediaExtra<'_> {
+    /// The extras of a media message that has only a `mediaKeyTimestamp`.
+    fn timestamp(media_key_timestamp: Option<i64>) -> Self {
+        Self { file_name: None, media_key_timestamp }
+    }
+}
+
+/// The extras of a document message: its raw file name and `mediaKeyTimestamp`.
+fn document_extra(doc: &wa::message::DocumentMessage) -> MediaExtra<'_> {
+    MediaExtra { file_name: doc.file_name.as_deref(), media_key_timestamp: doc.media_key_timestamp }
+}
+
+/// What `extract_content_inner` does with a media message's bytes.
+enum MediaMode<'a> {
+    /// Live ingest: download the bytes (one slot of `dl_semaphore` at a time, size-limited); the
+    /// content carries them, because they feed the inbound event.
+    Download { client: &'a Arc<Client>, dl_semaphore: &'a Semaphore },
+    /// Stored history (ADR 0048): download nothing. The content carries no bytes, and the media
+    /// message's reference is kept in `media_ref` for the caller to store (`media_refs`, ADR 0005).
+    ///
+    /// `view_once` is whether the extractor's recursion has entered a view-once wrapper or read a
+    /// view-once flag on the media message itself (`MediaMode::mark_view_once`); it goes into the
+    /// reference, so no separate walk of the message can disagree with the extraction.
+    Reference { media_ref: Option<Box<crate::storage::MediaRefRow>>, view_once: bool },
+}
+
+/// Why a media message gave no content (the two non-content `ExtractResult`s).
+enum MediaSkip {
+    /// Over `MAX_MEDIA_BYTES`: nothing to retry.
+    TooLarge,
+    /// The media location is unsafe (`unsafe_media_location`): nothing to retry.
+    Refused,
+    /// The download failed: may succeed on a redelivery.
+    DownloadFailed,
+}
+
+impl From<MediaSkip> for ExtractResult {
+    fn from(skip: MediaSkip) -> Self {
+        match skip {
+            MediaSkip::TooLarge | MediaSkip::Refused => ExtractResult::Unhandled,
+            MediaSkip::DownloadFailed => ExtractResult::TransientFailure,
+        }
+    }
+}
+
+impl MediaMode<'_> {
+    /// A mode for stored history: no download, the reference is recorded.
+    fn reference() -> MediaMode<'static> {
+        MediaMode::Reference { media_ref: None, view_once: false }
+    }
+
+    /// The reference `Reference` mode recorded for the media message it extracted, if any, with
+    /// `view_once` set from what the recursion saw (`Some(false)` for ordinary media).
+    fn into_media_ref(self) -> Option<crate::storage::MediaRefRow> {
+        match self {
+            Self::Reference { media_ref, view_once } => {
+                media_ref.map(|m| crate::storage::MediaRefRow { view_once: Some(view_once), ..*m })
+            }
+            Self::Download { .. } => None,
+        }
+    }
+
+    /// Note that the message being extracted is view-once: called by the extractor when it enters
+    /// a view-once wrapper arm and for a media message that carries the flag itself. Only stored
+    /// history records it; live ingest downloads as before.
+    fn mark_view_once(&mut self) {
+        if let Self::Reference { view_once, .. } = self {
+            *view_once = true;
+        }
+    }
+
+    /// The bytes of one media message, per mode. `what` names the media type in logs; `mime`,
+    /// `width` and `height` are what the content will carry (kept in the reference), and `extra`
+    /// is what the reference keeps beyond `Downloadable` (a document's raw file name, not the
+    /// `"file"` display fallback, and the message's `mediaKeyTimestamp`).
+    ///
+    /// `Download`: refuse a file over `MAX_MEDIA_BYTES` (by its `file_length`, before downloading,
+    /// and by its size after), refuse a media location that could send the request to another
+    /// host (`unsafe_media_location`; skipped as `Refused`, not retried, one WARN without the
+    /// value), then download it. `Reference`: record the reference and return no bytes. There is no size
+    /// limit, because nothing is downloaded: the row only describes the file.
+    async fn bytes(
+        &mut self,
+        what: &str,
+        media: &dyn Downloadable,
+        mime: &str,
+        width: Option<u32>,
+        height: Option<u32>,
+        extra: MediaExtra<'_>,
+    ) -> Result<Arc<[u8]>, MediaSkip> {
+        match self {
+            Self::Download { client, dl_semaphore } => {
+                if let Some(len) = media.file_length() {
+                    if len > MAX_MEDIA_BYTES {
+                        warn!(size = len, "{what} exceeds size limit, skipping");
+                        return Err(MediaSkip::TooLarge);
+                    }
+                }
+                if let Some(reason) = unsafe_media_location(media) {
+                    warn!("not downloading {what}: {reason}");
+                    return Err(MediaSkip::Refused);
+                }
+                let _permit = dl_semaphore.acquire().await.expect("semaphore closed");
+                match client.download(media).await {
+                    Ok(data) => {
+                        if data.len() as u64 > MAX_MEDIA_BYTES {
+                            warn!(size = data.len(), "downloaded {what} exceeds size limit");
+                            return Err(MediaSkip::TooLarge);
+                        }
+                        Ok(data.into())
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "failed to download {what}");
+                        Err(MediaSkip::DownloadFailed)
+                    }
+                }
+            }
+            Self::Reference { media_ref, .. } => {
+                *media_ref = Some(Box::new(media_ref_row(media, Some(mime), width, height, extra)));
+                Ok(Arc::from(Vec::<u8>::new()))
+            }
+        }
+    }
+}
+
+/// The `media_refs` row that describes one media message (ADR 0005): what a later download needs.
+///
+/// `remote_jid`, `participant` and `view_once` are the caller's to fill (the message key and the
+/// extraction), so they stay empty here.
+fn media_ref_row(
+    media: &dyn Downloadable,
+    mime: Option<&str>,
+    width: Option<u32>,
+    height: Option<u32>,
+    extra: MediaExtra<'_>,
+) -> crate::storage::MediaRefRow {
+    crate::storage::MediaRefRow {
+        media_key: media.media_key().map(<[u8]>::to_vec),
+        direct_path: media.direct_path().map(str::to_owned),
+        file_enc_sha256: media.file_enc_sha256().map(<[u8]>::to_vec),
+        mimetype: mime.map(str::to_owned),
+        file_length: media.file_length().and_then(|n| i64::try_from(n).ok()),
+        width: width.map(i64::from),
+        height: height.map(i64::from),
+        file_name: extra.file_name.map(str::to_owned),
+        file_sha256: media.file_sha256().map(<[u8]>::to_vec),
+        media_key_timestamp: extra.media_key_timestamp,
+        ..Default::default()
+    }
+}
+
+/// The media reference of a cached live message, for the dev-only media probe: the five media
+/// kinds, after the ephemeral, view-once and document-with-caption wrappers. Live ingest stores
+/// no reference (ADR 0050 decision 10), so the in-memory message cache is the only source.
+#[cfg(feature = "media-probe")]
+fn cached_media_ref(msg: &wa::Message) -> Option<crate::storage::MediaRefRow> {
+    let inner = unwrap_to_inner(msg);
+    let inner = inner.document_with_caption_message.as_ref().and_then(|d| d.message.as_deref()).unwrap_or(inner);
+    if let Some(m) = inner.image_message.as_deref() {
+        let extra = MediaExtra::timestamp(m.media_key_timestamp);
+        Some(media_ref_row(m, m.mimetype.as_deref(), m.width, m.height, extra))
+    } else if let Some(m) = inner.video_message.as_deref() {
+        let extra = MediaExtra::timestamp(m.media_key_timestamp);
+        Some(media_ref_row(m, m.mimetype.as_deref(), m.width, m.height, extra))
+    } else if let Some(m) = inner.audio_message.as_deref() {
+        let extra = MediaExtra::timestamp(m.media_key_timestamp);
+        Some(media_ref_row(m, m.mimetype.as_deref(), None, None, extra))
+    } else if let Some(m) = inner.document_message.as_deref() {
+        Some(media_ref_row(m, m.mimetype.as_deref(), None, None, document_extra(m)))
+    } else {
+        inner.sticker_message.as_deref().map(|m| {
+            let extra = MediaExtra::timestamp(m.media_key_timestamp);
+            media_ref_row(m, m.mimetype.as_deref(), m.width, m.height, extra)
+        })
+    }
+}
+
+/// The shape of a revoke's key for the debug log: its `from_me` as `"true"`, `"false"` or
+/// `"absent"`, and whether it names a participant (a non-empty one). Never the JIDs or the ID.
+fn revoke_key_shape(key: &wa::MessageKey) -> (&'static str, bool) {
+    let from_me = match key.from_me {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "absent",
+    };
+    (from_me, key.participant.as_deref().is_some_and(|p| !p.is_empty()))
+}
+
+/// The target message ID of a revoke: a protocol message of type REVOKE (0) with a key. Logs the
+/// key's shape once at debug level. The key does not gate the revoke judgement (`is_revoked`
+/// judges by identities); the shape is logged only to confirm, from real revokes, how WhatsApp
+/// writes it (design §5.5).
+fn revoke_target(proto: &wa::message::ProtocolMessage) -> Option<String> {
+    if proto.r#type != Some(wa::message::protocol_message::Type::Revoke as i32) {
+        return None;
+    }
+    let key = proto.key.as_ref()?;
+    // Both fields are a `&'static str` and a `bool` by construction: no JID and no ID can reach
+    // the log through this line.
+    let (key_from_me, participant_present) = revoke_key_shape(key);
+    debug!(key_from_me, participant_present, "revoke key shape");
+    Some(key.id.clone().unwrap_or_default())
+}
+
+/// The target of the sender revoke that `msg` is, if it is one, read straight from the raw message
+/// through the wrappers the extractor unwraps (ephemeral, view-once) to the extractor's depth
+/// (`MAX_EXTRACT_DEPTH`). It is the extractor's revoke test without the media branches, so it
+/// never downloads anything: the allowlist drops a message before extraction, and a revoke from a
+/// sender it drops still leaves its revoke row.
+///
+/// One difference from the extractor, accepted: a message that carries a revoke *and* content the
+/// extractor reads first (media, a contact, a reaction, an edit) is a revoke here and that content
+/// there. It claims only that its own sender deleted the message it names, which is the sender's
+/// to say, and the judgement checks the identities anyway.
+fn sender_revoke_target(msg: &wa::Message) -> Option<String> {
+    let mut current = msg;
+    for _ in 0..=MAX_EXTRACT_DEPTH {
+        if let Some(target) = current.protocol_message.as_deref().and_then(revoke_target) {
+            return Some(target);
+        }
+        current = wrapped_inner(current)?;
+    }
+    None
+}
+
+/// Try to extract structured content from an inbound message (live ingest: media is downloaded).
 async fn extract_content(
     msg: &wa::Message,
     client: &Arc<Client>,
@@ -3011,14 +4477,15 @@ async fn extract_content(
     store: &Store,
     sender_jid: Option<&str>,
 ) -> ExtractResult {
-    extract_content_inner(msg, client, dl_semaphore, 0, store, sender_jid).await
+    let mut media = MediaMode::Download { client, dl_semaphore };
+    extract_content_inner(msg, &mut media, 0, store, sender_jid).await
 }
 
-/// Inner recursive extractor with depth limit.
+/// Inner recursive extractor with depth limit. `media` decides what happens to a media message's
+/// bytes (`MediaMode`): live ingest downloads them, stored history only records the reference.
 async fn extract_content_inner(
     msg: &wa::Message,
-    client: &Arc<Client>,
-    dl_semaphore: &Semaphore,
+    media: &mut MediaMode<'_>,
     depth: u8,
     store: &Store,
     sender_jid: Option<&str>,
@@ -3032,138 +4499,87 @@ async fn extract_content_inner(
 
     // --- Image ---
     if let Some(ref img) = msg.image_message {
-        if let Some(len) = img.file_length {
-            if len > MAX_MEDIA_BYTES { warn!(size = len, "image exceeds size limit, skipping"); return ExtractResult::Unhandled; }
-        }
         let caption = img.caption.clone();
         let mime = img.mimetype.clone().unwrap_or_else(|| "image/jpeg".to_string());
         let width = img.width;
         let height = img.height;
-        let _permit = dl_semaphore.acquire().await.expect("semaphore closed");
-        match client.download(img.as_ref() as &dyn Downloadable).await {
-            Ok(data) => {
-                if data.len() as u64 > MAX_MEDIA_BYTES { warn!(size = data.len(), "downloaded image exceeds size limit"); return ExtractResult::Unhandled; }
-                return ExtractResult::Content(InboundContent::Image { data: data.into(), mime, caption, width, height });
-            }
-            Err(e) => {
-                warn!(error = %e, "failed to download image");
-                return ExtractResult::TransientFailure;
-            }
+        if img.view_once == Some(true) {
+            media.mark_view_once();
         }
+        return match media.bytes("image", img.as_ref() as &dyn Downloadable, &mime, width, height, MediaExtra::timestamp(img.media_key_timestamp)).await {
+            Ok(data) => ExtractResult::Content(InboundContent::Image { data, mime, caption, width, height }),
+            Err(skip) => skip.into(),
+        };
     }
 
     // --- Video (includes PTV/video notes) ---
     if let Some(vid) = msg.video_message.as_deref().or(msg.ptv_message.as_deref()) {
-        if let Some(len) = vid.file_length {
-            if len > MAX_MEDIA_BYTES { warn!(size = len, "video exceeds size limit, skipping"); return ExtractResult::Unhandled; }
-        }
         let caption = vid.caption.clone();
         let mime = vid.mimetype.clone().unwrap_or_else(|| "video/mp4".to_string());
         let seconds = vid.seconds;
         let width = vid.width;
         let height = vid.height;
         let is_gif = vid.gif_playback.unwrap_or(false);
-        let _permit = dl_semaphore.acquire().await.expect("semaphore closed");
-        match client.download(vid as &dyn Downloadable).await {
-            Ok(data) => {
-                if data.len() as u64 > MAX_MEDIA_BYTES { warn!(size = data.len(), "downloaded video exceeds size limit"); return ExtractResult::Unhandled; }
-                return ExtractResult::Content(InboundContent::Video { data: data.into(), mime, caption, seconds, width, height, is_gif });
-            }
-            Err(e) => {
-                warn!(error = %e, "failed to download video");
-                return ExtractResult::TransientFailure;
-            }
+        if vid.view_once == Some(true) {
+            media.mark_view_once();
         }
+        return match media.bytes("video", vid as &dyn Downloadable, &mime, width, height, MediaExtra::timestamp(vid.media_key_timestamp)).await {
+            Ok(data) => ExtractResult::Content(InboundContent::Video { data, mime, caption, seconds, width, height, is_gif }),
+            Err(skip) => skip.into(),
+        };
     }
 
     // --- Audio ---
     if let Some(ref aud) = msg.audio_message {
-        if let Some(len) = aud.file_length {
-            if len > MAX_MEDIA_BYTES { warn!(size = len, "audio exceeds size limit, skipping"); return ExtractResult::Unhandled; }
-        }
         let mime = aud.mimetype.clone().unwrap_or_else(|| "audio/ogg".to_string());
         let seconds = aud.seconds;
         let is_voice = aud.ptt.unwrap_or(false);
-        let _permit = dl_semaphore.acquire().await.expect("semaphore closed");
-        match client.download(aud.as_ref() as &dyn Downloadable).await {
-            Ok(data) => {
-                if data.len() as u64 > MAX_MEDIA_BYTES { warn!(size = data.len(), "downloaded audio exceeds size limit"); return ExtractResult::Unhandled; }
-                return ExtractResult::Content(InboundContent::Audio { data: data.into(), mime, seconds, is_voice });
-            }
-            Err(e) => {
-                warn!(error = %e, "failed to download audio");
-                return ExtractResult::TransientFailure;
-            }
+        if aud.view_once == Some(true) {
+            media.mark_view_once();
         }
+        return match media.bytes("audio", aud.as_ref() as &dyn Downloadable, &mime, None, None, MediaExtra::timestamp(aud.media_key_timestamp)).await {
+            Ok(data) => ExtractResult::Content(InboundContent::Audio { data, mime, seconds, is_voice }),
+            Err(skip) => skip.into(),
+        };
     }
 
     // --- Document ---
     if let Some(ref doc) = msg.document_message {
-        if let Some(len) = doc.file_length {
-            if len > MAX_MEDIA_BYTES { warn!(size = len, "document exceeds size limit, skipping"); return ExtractResult::Unhandled; }
-        }
         let mime = doc.mimetype.clone().unwrap_or_else(|| "application/octet-stream".to_string());
         let filename = doc.file_name.clone().unwrap_or_else(|| "file".to_string());
         let caption = doc.caption.clone();
         let page_count = doc.page_count;
-        let _permit = dl_semaphore.acquire().await.expect("semaphore closed");
-        match client.download(doc.as_ref() as &dyn Downloadable).await {
-            Ok(data) => {
-                if data.len() as u64 > MAX_MEDIA_BYTES { warn!(size = data.len(), "downloaded document exceeds size limit"); return ExtractResult::Unhandled; }
-                return ExtractResult::Content(InboundContent::Document { data: data.into(), mime, filename, caption, page_count });
-            }
-            Err(e) => {
-                warn!(error = %e, "failed to download document");
-                return ExtractResult::TransientFailure;
-            }
-        }
+        return match media.bytes("document", doc.as_ref() as &dyn Downloadable, &mime, None, None, document_extra(doc)).await {
+            Ok(data) => ExtractResult::Content(InboundContent::Document { data, mime, filename, caption, page_count }),
+            Err(skip) => skip.into(),
+        };
     }
 
     // --- Document with caption (wrapper) ---
     if let Some(ref dwc) = msg.document_with_caption_message {
         if let Some(ref inner) = dwc.message {
             if let Some(ref doc) = inner.document_message {
-                if let Some(len) = doc.file_length {
-                    if len > MAX_MEDIA_BYTES { warn!(size = len, "document exceeds size limit, skipping"); return ExtractResult::Unhandled; }
-                }
                 let mime = doc.mimetype.clone().unwrap_or_else(|| "application/octet-stream".to_string());
                 let filename = doc.file_name.clone().unwrap_or_else(|| "file".to_string());
                 let caption = doc.caption.clone();
                 let page_count = doc.page_count;
-                let _permit = dl_semaphore.acquire().await.expect("semaphore closed");
-                match client.download(doc.as_ref() as &dyn Downloadable).await {
-                    Ok(data) => {
-                        if data.len() as u64 > MAX_MEDIA_BYTES { warn!(size = data.len(), "downloaded document exceeds size limit"); return ExtractResult::Unhandled; }
-                        return ExtractResult::Content(InboundContent::Document { data: data.into(), mime, filename, caption, page_count });
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "failed to download document (with caption)");
-                        return ExtractResult::TransientFailure;
-                    }
-                }
+                return match media.bytes("document", doc.as_ref() as &dyn Downloadable, &mime, None, None, document_extra(doc)).await {
+                    Ok(data) => ExtractResult::Content(InboundContent::Document { data, mime, filename, caption, page_count }),
+                    Err(skip) => skip.into(),
+                };
             }
         }
     }
 
     // --- Sticker ---
     if let Some(ref stk) = msg.sticker_message {
-        if let Some(len) = stk.file_length {
-            if len > MAX_MEDIA_BYTES { warn!(size = len, "sticker exceeds size limit, skipping"); return ExtractResult::Unhandled; }
-        }
         let mime = stk.mimetype.clone().unwrap_or_else(|| "image/webp".to_string());
         let is_animated = stk.is_animated.unwrap_or(false);
         let sticker_emoji = stk.accessibility_label.clone();
-        let _permit = dl_semaphore.acquire().await.expect("semaphore closed");
-        match client.download(stk.as_ref() as &dyn Downloadable).await {
-            Ok(data) => {
-                if data.len() as u64 > MAX_MEDIA_BYTES { warn!(size = data.len(), "downloaded sticker exceeds size limit"); return ExtractResult::Unhandled; }
-                return ExtractResult::Content(InboundContent::Sticker { data: data.into(), mime, is_animated, sticker_emoji });
-            }
-            Err(e) => {
-                warn!(error = %e, "failed to download sticker");
-                return ExtractResult::TransientFailure;
-            }
-        }
+        return match media.bytes("sticker", stk.as_ref() as &dyn Downloadable, &mime, stk.width, stk.height, MediaExtra::timestamp(stk.media_key_timestamp)).await {
+            Ok(data) => ExtractResult::Content(InboundContent::Sticker { data, mime, is_animated, sticker_emoji }),
+            Err(skip) => skip.into(),
+        };
     }
 
     // --- Location ---
@@ -3289,13 +4705,8 @@ async fn extract_content_inner(
 
     // --- Protocol message (revokes / deletes) ---
     if let Some(ref proto) = msg.protocol_message {
-        // Revoke = type 0 (REVOKE) with a key
-        if proto.r#type == Some(0) {
-            if let Some(ref key) = proto.key {
-                return ExtractResult::Content(InboundContent::Revoke {
-                    target_id: key.id.clone().unwrap_or_default(),
-                });
-            }
+        if let Some(target_id) = revoke_target(proto) {
+            return ExtractResult::Content(InboundContent::Revoke { target_id });
         }
     }
 
@@ -3413,24 +4824,27 @@ async fn extract_content_inner(
     // --- Ephemeral wrapper (unwrap and recurse) ---
     if let Some(ref eph) = msg.ephemeral_message {
         if let Some(ref inner) = eph.message {
-            return Box::pin(extract_content_inner(inner, client, dl_semaphore, depth + 1, store, sender_jid)).await;
+            return Box::pin(extract_content_inner(inner, media, depth + 1, store, sender_jid)).await;
         }
     }
 
-    // --- View-once wrapper (unwrap and recurse) ---
+    // --- View-once wrapper (unwrap and recurse; stored history notes that the media is view-once) ---
     if let Some(ref vo) = msg.view_once_message {
         if let Some(ref inner) = vo.message {
-            return Box::pin(extract_content_inner(inner, client, dl_semaphore, depth + 1, store, sender_jid)).await;
+            media.mark_view_once();
+            return Box::pin(extract_content_inner(inner, media, depth + 1, store, sender_jid)).await;
         }
     }
     if let Some(ref vo2) = msg.view_once_message_v2 {
         if let Some(ref inner) = vo2.message {
-            return Box::pin(extract_content_inner(inner, client, dl_semaphore, depth + 1, store, sender_jid)).await;
+            media.mark_view_once();
+            return Box::pin(extract_content_inner(inner, media, depth + 1, store, sender_jid)).await;
         }
     }
     if let Some(ref vo2_ext) = msg.view_once_message_v2_extension {
         if let Some(ref inner) = vo2_ext.message {
-            return Box::pin(extract_content_inner(inner, client, dl_semaphore, depth + 1, store, sender_jid)).await;
+            media.mark_view_once();
+            return Box::pin(extract_content_inner(inner, media, depth + 1, store, sender_jid)).await;
         }
     }
 
@@ -3443,7 +4857,7 @@ async fn extract_content_inner(
 
 /// Try to find the alternate form of a chat JID (PN→LID or LID→PN).
 /// Used for poll key lookups that may have been stored under a different JID format.
-async fn resolve_alternate_chat_jid(chat_jid: &str, store: &Store) -> Option<String> {
+pub(crate) async fn resolve_alternate_chat_jid(chat_jid: &str, store: &Store) -> Option<String> {
     let (user_part, server) = chat_jid.split_once('@')?;
     let bare_user = user_part.split(':').next().unwrap_or(user_part);
 
@@ -3461,19 +4875,14 @@ async fn resolve_alternate_chat_jid(chat_jid: &str, store: &Store) -> Option<Str
     None
 }
 
-/// Strip the `@server` suffix and any `:device` qualifier to get the bare user part.
-fn bare_lid_user(jid_str: &str) -> &str {
-    let user_part = jid_str.split('@').next().unwrap_or(jid_str);
-    user_part.split(':').next().unwrap_or(user_part)
-}
-
 /// Resolve a chat JID from @lid to @s.whatsapp.net using the LID mapping table.
 /// Returns the original JID unchanged if it's not an @lid JID or no mapping exists.
 /// Groups (@g.us) and other non-LID JIDs pass through unchanged.
 ///
 /// When available, `sender_alt` from wa-rs is used as an inline fallback before
 /// hitting the database — this covers the first-message edge case where the LID
-/// mapping hasn't been persisted yet.
+/// mapping hasn't been persisted yet. The alt must name the other person: for the chat of a live
+/// message use `resolve_live_chat_jid`, which drops the alt of an own message.
 async fn resolve_chat_jid(raw: &str, sender_alt: Option<&wacore_binary::jid::Jid>, store: &Store) -> String {
     let Some((_, "lid")) = raw.split_once('@') else {
         return raw.to_string();
@@ -3485,11 +4894,50 @@ async fn resolve_chat_jid(raw: &str, sender_alt: Option<&wacore_binary::jid::Jid
         }
     }
     // 2. Fall back to DB lookup
-    let bare = bare_lid_user(raw);
+    let bare = bare_user(raw);
     if let Ok(Some(entry)) = store.get_lid_mapping(bare).await {
         return format!("{}@s.whatsapp.net", entry.phone_number);
     }
     raw.to_string()
+}
+
+/// Key the chat of a live message (`Event::Message`).
+///
+/// A received message resolves like `resolve_chat_jid`: the sender's alt is the other person's
+/// phone JID, which is also the chat.
+///
+/// An own message (`is_from_me`) is different: its chat is the *recipient* (the other person),
+/// and wa-rs sets the sender's alt to the account's *own* phone JID when the message arrives from
+/// a LID (`wacore` `messages.rs`, own-message branch; `recipient_alt` is never filled at this
+/// pin). Keying the chat with that alt would file the message under the account's own number.
+/// So an own message ignores the alt: a `@lid` chat resolves through the LID mapping only, and
+/// stays `@lid` when the mapping is unknown. Phone and group chats pass through unchanged.
+///
+/// The one exception is the self-chat ("message yourself"): its chat is the account's own LID,
+/// which is the account's own phone JID. `own_lid` and `own_pn` are the client's device snapshot
+/// (`Client::get_lid` / `Client::get_pn`), the same one wa-rs used to set `is_from_me`, so no
+/// database read is needed to recognise the account.
+async fn resolve_live_chat_jid(
+    chat_raw: &str,
+    sender_alt: Option<&Jid>,
+    is_from_me: bool,
+    own_lid: Option<&Jid>,
+    own_pn: Option<&Jid>,
+    store: &Store,
+) -> String {
+    if !is_from_me {
+        return resolve_chat_jid(chat_raw, sender_alt, store).await;
+    }
+    if let (Some(own_lid), Some(own_pn)) = (own_lid, own_pn) {
+        let is_own_lid_chat = chat_raw
+            .split_once('@')
+            .is_some_and(|(_, server)| server == "lid")
+            && bare_user(chat_raw) == own_lid.user.as_str();
+        if is_own_lid_chat {
+            return format!("{}@s.whatsapp.net", own_pn.user);
+        }
+    }
+    resolve_chat_jid(chat_raw, None, store).await
 }
 
 /// Resolve a sender JID to a phone number using the LID mapping table.
@@ -3512,7 +4960,7 @@ async fn resolve_sender(sender_raw: &str, sender_alt: Option<&wacore_binary::jid
     // 1. Try sender_alt (inline PN from wa-rs)
     if let Some(alt) = sender_alt {
         if alt.server == "s.whatsapp.net" {
-            return alt.user.clone();
+            return alt.user.to_string();
         }
     }
 
@@ -3734,7 +5182,7 @@ async fn handle_outbound(
 
 /// Parse a JID string (phone@s.whatsapp.net or raw phone number).
 /// Handles formatted phone numbers like "+1 (555) 123-4567" → "15551234567@s.whatsapp.net".
-fn parse_jid(s: &str) -> Result<Jid> {
+pub(crate) fn parse_jid(s: &str) -> Result<Jid> {
     if s.contains('@') {
         Jid::from_str(s).map_err(|e| anyhow::anyhow!("bad JID: {e}"))
     } else {
@@ -3905,6 +5353,39 @@ fn normalize_phone(raw: &str) -> String {
     raw.chars().filter(|c| c.is_ascii_digit()).collect()
 }
 
+/// Decide the effective WhatsApp "Linked Devices" name and what (if anything) should be
+/// (re)written to the `device_name` metadata key, given the device's pairing state.
+///
+/// WhatsApp only reads `device_props` from the client payload sent while unpaired; an
+/// already-paired device's login payload never resends it (wa-rs `Device::get_client_payload`,
+/// `wacore/src/store/device.rs`), so the name is fixed for the life of a pairing:
+///
+/// - **Not paired** (fresh DB, or credentials cleared after logout): use `configured`
+///   (the env override, else `BridgeConfig::device_name`'s default) and persist it, so a
+///   pairing that completes afterward is pinned to the name that was actually sent. If
+///   pairing doesn't complete, nothing changed — the next start re-evaluates `configured`.
+/// - **Paired, with a `stored` name**: that name wins — `configured` is ignored, nothing
+///   new to persist.
+/// - **Paired, with no `stored` name**: a legacy session paired before this feature
+///   existed, when every pairing used the hard-coded "Habb" device name — backfill that
+///   value and persist it.
+///
+/// Returns `(effective_name, name_to_persist)`; the caller should call `set_metadata`
+/// with `name_to_persist` when it's `Some`.
+fn resolve_device_name(paired: bool, stored: Option<&str>, configured: &str) -> (String, Option<String>) {
+    if !paired {
+        let name = configured.to_string();
+        return (name.clone(), Some(name));
+    }
+    match stored {
+        Some(name) => (name.to_string(), None),
+        None => {
+            let legacy = "Habb".to_string();
+            (legacy.clone(), Some(legacy))
+        }
+    }
+}
+
 /// Generate a random jitter in [0, base_ms/2) using xorshift on system time + atomic counter.
 /// The counter prevents identical jitter when called in rapid succession (nanos often repeat).
 fn rand_jitter_ms(base_ms: u64) -> u64 {
@@ -3928,12 +5409,537 @@ fn rand_jitter_ms(base_ms: u64) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
+// LiveHistorySource — real WhatsApp history fetch (Wave B2b)
+// ---------------------------------------------------------------------------
+
+/// How long a history fetch waits for the phone's answer. A phone that is asleep can receive
+/// the request minutes late (seen 2026-10-21: its receipt came 2.5 min after the request),
+/// while an awake one answers in about a second. A late answer after this wait is dropped.
+const HISTORY_FETCH_WAIT: Duration = Duration::from_secs(180);
+
+/// The error for a fetch the phone did not answer within `HISTORY_FETCH_WAIT`.
+fn history_fetch_timeout_error() -> anyhow::Error {
+    anyhow::anyhow!(
+        "LiveHistorySource: the phone did not answer within {} s; it may be asleep or offline: open WhatsApp on the phone, then retry",
+        HISTORY_FETCH_WAIT.as_secs()
+    )
+}
+
+/// Real `HistorySource` impl: issues `client.fetch_message_history`, registers a
+/// correlator entry, awaits the matching `Event::HistorySync`, then drains the batch.
+pub(crate) struct LiveHistorySource {
+    client_handle: Arc<ParkingMutex<Option<Arc<Client>>>>,
+    correlator: Arc<crate::backfill::HistoryCorrelator>,
+    store: Store,
+}
+
+impl LiveHistorySource {
+    pub fn new(
+        client_handle: Arc<ParkingMutex<Option<Arc<Client>>>>,
+        correlator: Arc<crate::backfill::HistoryCorrelator>,
+        store: Store,
+    ) -> Self {
+        Self { client_handle, correlator, store }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::backfill::HistorySource for LiveHistorySource {
+    /// Ready iff the WA client is currently connected. ADR 0026 connection-gating.
+    fn is_ready(&self) -> bool {
+        get_client_handle(&self.client_handle).is_some()
+    }
+
+    async fn fetch_older(
+        &self,
+        chat_jid: &str,
+        anchor: &crate::backfill::Anchor,
+        count: i32,
+    ) -> anyhow::Result<crate::backfill::HistoryBatch> {
+        let jid = parse_jid(chat_jid)?;
+        let client = get_client_handle(&self.client_handle)
+            .ok_or_else(|| anyhow::anyhow!("LiveHistorySource: no active client"))?;
+
+        let sid = client
+            .fetch_message_history(
+                &jid,
+                &anchor.oldest_msg_id,
+                anchor.oldest_msg_from_me,
+                anchor.oldest_msg_timestamp_ms,
+                count,
+            )
+            .await?;
+
+        // NOTE: tiny register-after-sid window is acceptable — single in-flight fetch,
+        // seconds-scale latency; ADR 0026 single-flight.
+        let rx = self.correlator.register(sid);
+
+        let lazy = tokio::time::timeout(HISTORY_FETCH_WAIT, rx)
+            .await
+            .map_err(|_| history_fetch_timeout_error())?
+            .map_err(|_| anyhow::anyhow!("LiveHistorySource: correlator sender dropped"))?;
+
+        let hs = lazy
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("LiveHistorySource: history sync decode failed"))?;
+
+        // Build the accepted-ids set: the requested phone JID plus the LID alias if known.
+        // The phone may return Conversation.id as a LID even though we requested by phone JID.
+        // We probe lid_pn_mapping by the bare phone number (e.g. "972542271337").
+        let mut accepted_ids = vec![chat_jid.to_string()];
+        if let Some((bare_phone, _)) = chat_jid.split_once('@') {
+            if let Ok(Some(entry)) = self.store.get_pn_mapping(bare_phone).await {
+                accepted_ids.push(format!("{}@lid", entry.lid));
+            }
+        }
+
+        Ok(crate::backfill::drain_history_sync(hs, &accepted_ids))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// History storage — the backfill sink and unmatched history-sync chunks share it
+// ---------------------------------------------------------------------------
+
+/// `messages.source` of a message stored from an on-demand fetch, or from a late answer to one.
+const SOURCE_BACKFILL: &str = "backfill";
+/// `messages.source` of a message stored from the history package the phone sends at pairing
+/// (ADR 0048).
+const SOURCE_BOOTSTRAP: &str = "bootstrap";
+
+/// What storing a run of history messages did. Every message lands in exactly one of the first
+/// four fields.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct PersistCounts {
+    /// New rows written.
+    stored: usize,
+    /// Already stored (live, an earlier chunk or a fetch): the existing row is kept.
+    duplicates: usize,
+    /// Nothing to store: no payload or key, or content the extractor does not handle.
+    unstorable: usize,
+    /// The write failed (a database error); a message and its reference are written in one
+    /// transaction, so a failed reference drops its message too and counts here.
+    failed: usize,
+    /// `media_refs` rows written, for new media messages (ADR 0005).
+    media_refs: usize,
+    /// Sub-count of `duplicates`: the stored media reference got a NULL column filled (or a
+    /// `view_once` raised).
+    media_refs_filled: usize,
+    /// Sub-count of `duplicates`: a missing media reference was created (the stored row is not live).
+    media_refs_created: usize,
+    /// Sub-count of `duplicates`: a media duplicate whose chat, sender, `from_me` or kind differs
+    /// from the stored message; nothing was changed.
+    duplicate_mismatch: usize,
+}
+
+impl PersistCounts {
+    fn add(&mut self, other: PersistCounts) {
+        self.stored += other.stored;
+        self.duplicates += other.duplicates;
+        self.unstorable += other.unstorable;
+        self.failed += other.failed;
+        self.media_refs += other.media_refs;
+        self.media_refs_filled += other.media_refs_filled;
+        self.media_refs_created += other.media_refs_created;
+        self.duplicate_mismatch += other.duplicate_mismatch;
+    }
+}
+
+/// Store `messages` as rows of `chat_jid`: extract the content (the single extraction path,
+/// ADR 0014) without downloading any media, classify `embed_status` like live ingest,
+/// `INSERT OR IGNORE` by message id, write the `media_refs` row of a new media message in the same
+/// transaction (`Store::insert_history_message`; a duplicate fills or creates a reference by the
+/// duplicate rule), and wake the embedding-drain worker for each new row left 'pending' (M2.3.2).
+/// Used by the backfill sink (`source` = backfill) and for unmatched history-sync chunks. Never
+/// fails: a message that cannot be stored is counted, not raised.
+///
+/// `dm_alt` is the phone JID of a `@lid` direct chat (the conversation's `pnJid`): it resolves
+/// the sender of a DM message like the chat itself, as live messages use `sender_alt`.
+///
+/// An own message (`from_me`) whose key has no participant stores the account's own phone JID
+/// (`Store::own_phone_jid`, read once per call) as the sender: its `remote_jid` names the group
+/// or the other person, not the sender. Without a known own number the `remote_jid` stays the
+/// fallback.
+async fn persist_history_messages(
+    store: &Store,
+    embed_notify: &tokio::sync::Notify,
+    chat_jid: &str,
+    dm_alt: Option<&Jid>,
+    messages: &[wa::WebMessageInfo],
+    source: &str,
+) -> PersistCounts {
+    let mut counts = PersistCounts::default();
+    let own_phone_jid = store.own_phone_jid().await.unwrap_or_else(|e| {
+        debug!(error = %e, "history persist: own phone JID lookup failed");
+        None
+    });
+
+    for web in messages {
+        // Skip messages with no payload
+        let Some(msg) = web.message.as_deref() else {
+            counts.unstorable += 1;
+            continue;
+        };
+
+        // Use the requested chat_jid (phone JID) rather than web.key.remote_jid (may be LID).
+        // This ensures stored rows unify with the live timeline under the phone JID.
+        let Some(msg_id) = web.key.id.as_deref() else {
+            counts.unstorable += 1;
+            continue;
+        };
+        let from_me = web.key.from_me.unwrap_or(false);
+        // messageTimestamp is Unix seconds in the proto
+        let ts_secs = web.message_timestamp.unwrap_or(0) as i64;
+
+        // For group messages the real sender is in `participant`; for DMs it's the remote JID,
+        // except for an own message: its key has no participant and its `remote_jid` is the group
+        // or the other person, so the sender is the account's own phone JID.
+        // Resolve @lid → @s.whatsapp.net so the stored sender matches the live path.
+        let (sender_raw, sender_alt) = match web.key.participant.as_deref() {
+            Some(participant) => (participant, None),
+            None => match own_phone_jid.as_deref() {
+                Some(own) if from_me => (own, None),
+                _ => (web.key.remote_jid.as_deref().unwrap_or(""), dm_alt),
+            },
+        };
+        let sender_resolved = resolve_chat_jid(sender_raw, sender_alt, store).await;
+        let sender_jid = sender_resolved.as_str();
+
+        // No download: a history row keeps the media's label and reference, not its bytes
+        // (ADR 0048; the reference is what a later on-demand download starts from, ADR 0005).
+        let mut media = MediaMode::reference();
+        match extract_content_inner(msg, &mut media, 0, store, Some(sender_jid)).await {
+            ExtractResult::Content(c) => {
+                // The reference carries the key's raw JIDs (as the phone sent them, LID or phone
+                // form) and, from the extraction, whether the media is view-once.
+                let media_ref = media.into_media_ref().map(|m| crate::storage::MediaRefRow {
+                    remote_jid: web.key.remote_jid.clone(),
+                    participant: web.key.participant.clone(),
+                    ..m
+                });
+                // The label shows the size the proto gives (`file_length`), as a download would
+                // have measured it.
+                let media_len = media_ref.as_ref().and_then(|m| u64::try_from(m.file_length?).ok());
+                let body_str = c.display_text_with_media_len(media_len);
+                let body_opt = if body_str.is_empty() { None } else { Some(body_str.as_str()) };
+                // M2.2.2/2.2.3: same write-time classification as the live-ingest call site
+                // (bridge.rs, ExtractResult::Content branch above) — see that comment for the
+                // Option C / backlog-tolerance rationale (ADR 0016/0038). Stored history rows get
+                // exactly the same classification discipline as live-ingested ones.
+                let embed_status = c.embed_status();
+                let row = HistoryMessageRow {
+                    chat_jid: chat_jid.to_owned(),
+                    sender_jid: sender_jid.to_owned(),
+                    message_id: msg_id.to_owned(),
+                    content_kind: c.kind().to_owned(),
+                    body_text: body_opt.map(str::to_owned),
+                    timestamp: ts_secs,
+                    from_me,
+                    source: source.to_owned(),
+                    embed_status: embed_status.to_owned(),
+                };
+                match store.insert_history_message(row, media_ref).await {
+                    Ok(HistoryWrite::Stored { media_ref }) => {
+                        counts.stored += 1;
+                        counts.media_refs += usize::from(media_ref);
+                        // M2.3.2: fire embed_notify when a stored row lands 'pending'.
+                        if embed_status == "pending" {
+                            embed_notify.notify_one();
+                        }
+                    }
+                    Ok(HistoryWrite::Duplicate(duplicate)) => {
+                        counts.duplicates += 1;
+                        match duplicate {
+                            DuplicateMedia::Filled => counts.media_refs_filled += 1,
+                            DuplicateMedia::Created => counts.media_refs_created += 1,
+                            DuplicateMedia::Mismatch => counts.duplicate_mismatch += 1,
+                            DuplicateMedia::NoMedia | DuplicateMedia::Unchanged | DuplicateMedia::LiveRow => {}
+                        }
+                    }
+                    Err(e) => {
+                        counts.failed += 1;
+                        debug!(error = %crate::storage::store_error_text(&e), "history persist: insert_history_message failed");
+                    }
+                }
+            }
+            // Unhandled — skip; not an error for the batch
+            _ => counts.unstorable += 1,
+        }
+    }
+
+    if counts.failed > 0 {
+        // A message and its reference are written in one transaction, so a failed reference drops
+        // its message: report it for the backfill path too (counts only, no ids).
+        warn!(failed = counts.failed, "history persist: some messages could not be written");
+    }
+    if counts.duplicate_mismatch > 0 {
+        // Message ids are sender-chosen: a colliding id must never fill or create another
+        // message's reference. No JIDs or ids in the log.
+        warn!(
+            duplicate_mismatch = counts.duplicate_mismatch,
+            "history persist: media duplicates that do not match the stored message (chat, sender, from_me or kind) were left unchanged",
+        );
+    }
+
+    counts
+}
+
+// ---------------------------------------------------------------------------
+// LiveBatchSink — persist backfill batch via extract_content_inner (Wave B2b)
+// ---------------------------------------------------------------------------
+
+/// Real `BatchSink` impl: extracts content from `WebMessageInfo` via
+/// `extract_content_inner` (the single extraction path, ADR 0014) and persists
+/// via `Store::insert_message_if_new`. Media is not downloaded: a row keeps the media's label
+/// and its `media_refs` reference (ADR 0005, ADR 0048).
+pub(crate) struct LiveBatchSink {
+    store: Store,
+    /// Wakes the embedding-drain worker when a backfilled row lands 'pending' (M2.3.2).
+    embed_notify: Arc<tokio::sync::Notify>,
+}
+
+impl LiveBatchSink {
+    pub fn new(store: Store, embed_notify: Arc<tokio::sync::Notify>) -> Self {
+        Self { store, embed_notify }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::backfill::BatchSink for LiveBatchSink {
+    async fn persist_batch(
+        &self,
+        chat_jid: &str,
+        batch: &crate::backfill::HistoryBatch,
+    ) -> anyhow::Result<usize> {
+        let counts = persist_history_messages(
+            &self.store,
+            &self.embed_notify,
+            chat_jid,
+            None,
+            &batch.messages,
+            SOURCE_BACKFILL,
+        )
+        .await;
+        // The count this sink always returned: messages the store accepted, a duplicate included
+        // (only a trace log reads it).
+        Ok(counts.stored + counts.duplicates)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unmatched history-sync chunks — the pairing package and late on-demand answers (ADR 0048)
+// ---------------------------------------------------------------------------
+
+/// `messages.source` for a history-sync chunk no pending fetch claimed, or `None` to ignore it.
+///
+/// - An on-demand answer (`ON_DEMAND`) whose request has timed out is stored as `backfill`,
+///   whatever the flag says: the owner asked for it.
+/// - Anything else is the package the phone pushes at pairing: stored as `bootstrap`, unless
+///   `WHATSRUST_STORE_PAIRING_HISTORY=false` (`store_pairing_history`).
+///
+/// A chunk whose conversations turn out to be empty (push names, status) stores nothing either way.
+fn unmatched_history_source(sync_type: i32, store_pairing_history: bool) -> Option<&'static str> {
+    if sync_type == wa::message::HistorySyncType::OnDemand as i32 {
+        Some(SOURCE_BACKFILL)
+    } else if store_pairing_history {
+        Some(SOURCE_BOOTSTRAP)
+    } else {
+        None
+    }
+}
+
+/// The proto name of a history-sync type (`INITIAL_BOOTSTRAP`, `RECENT`, ...), for logs.
+fn history_sync_type_name(sync_type: i32) -> &'static str {
+    wa::message::HistorySyncType::try_from(sync_type).map_or("UNKNOWN", |t| t.as_str_name())
+}
+
+/// What storing the batches of one chunk did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ChunkStored {
+    /// Conversations that had messages to store.
+    conversations: usize,
+    counts: PersistCounts,
+}
+
+/// Store each conversation's batch as rows of its chat. The chat is keyed like live inbound
+/// messages (`resolve_chat_jid`): a `@lid` DM becomes the phone JID when the conversation's
+/// `pnJid` gives it (used first, as live messages use `sender_alt`) or `lid_pn_mapping` knows it;
+/// a group or phone JID passes through; an unmapped `@lid` without a `pnJid` stays as it is.
+async fn store_history_batches(
+    store: &Store,
+    embed_notify: &tokio::sync::Notify,
+    conversations: &[crate::backfill::ConversationBatch],
+    source: &str,
+) -> ChunkStored {
+    let mut stored = ChunkStored::default();
+    for conv in conversations {
+        let pn_jid = conv.pn_jid.as_deref().and_then(|p| Jid::from_str(p).ok());
+        let chat_jid = resolve_chat_jid(&conv.id, pn_jid.as_ref(), store).await;
+        let counts = persist_history_messages(
+            store,
+            embed_notify,
+            &chat_jid,
+            pn_jid.as_ref(),
+            &conv.batch.messages,
+            source,
+        )
+        .await;
+        stored.conversations += 1;
+        stored.counts.add(counts);
+    }
+    stored
+}
+
+/// Decode one unmatched chunk and store its messages as `source`, then log one line. Best-effort:
+/// a chunk that cannot be decoded or stored is a WARN, never an error for the caller. Runs in a
+/// spawned task (`spawn_store_unmatched_history`).
+async fn store_unmatched_history(
+    lazy: Box<wacore::types::events::LazyHistorySync>,
+    source: &'static str,
+    store: &Store,
+    embed_notify: &tokio::sync::Notify,
+) {
+    let sync_type = history_sync_type_name(lazy.sync_type());
+    // Inflating and decoding a multi-MB chunk takes tens of milliseconds: keep it off the async
+    // workers. Only the per-conversation batches come back; the decoded chunk is dropped there.
+    let decoded = tokio::task::spawn_blocking(move || {
+        lazy.get().map(|hs| crate::backfill::drain_all_conversations(hs, should_ignore_jid))
+    })
+    .await;
+    let conversations = match decoded {
+        Ok(Some(conversations)) => conversations,
+        Ok(None) => {
+            warn!(sync_type, "could not decode a history sync chunk: not stored");
+            return;
+        }
+        Err(e) => {
+            warn!(sync_type, error = %e, "decoding a history sync chunk failed: not stored");
+            return;
+        }
+    };
+    if conversations.is_empty() {
+        debug!(sync_type, "history sync chunk holds no messages to store");
+        return;
+    }
+
+    let stored = store_history_batches(store, embed_notify, &conversations, source).await;
+    info!(
+        sync_type,
+        source,
+        conversations = stored.conversations,
+        stored = stored.counts.stored,
+        duplicates = stored.counts.duplicates,
+        unstorable = stored.counts.unstorable,
+        media_refs = stored.counts.media_refs,
+        media_refs_filled = stored.counts.media_refs_filled,
+        media_refs_created = stored.counts.media_refs_created,
+        duplicate_mismatch = stored.counts.duplicate_mismatch,
+        "stored a history sync chunk",
+    );
+    if stored.counts.failed > 0 {
+        warn!(
+            sync_type,
+            failed = stored.counts.failed,
+            "some messages of a history sync chunk could not be written",
+        );
+    }
+}
+
+/// Handle a history-sync chunk no pending fetch claimed (see [`unmatched_history_source`]): store
+/// it in a spawned task, or ignore it. Pairing must never break and the event loop must never
+/// wait on this: the chunk may hold hundreds of conversations and storing does one or two
+/// database writes per message, so none of it runs inline. The task is detached and best-effort.
+fn spawn_store_unmatched_history(
+    lazy: Box<wacore::types::events::LazyHistorySync>,
+    store: &Store,
+    embed_notify: &Arc<tokio::sync::Notify>,
+    store_pairing_history: bool,
+) {
+    let sync_type = lazy.sync_type();
+    let Some(source) = unmatched_history_source(sync_type, store_pairing_history) else {
+        debug!(
+            sync_type = history_sync_type_name(sync_type),
+            "history sync chunk received (unmatched; pairing-history storage is off — ignored)",
+        );
+        return;
+    };
+    debug!(sync_type = history_sync_type_name(sync_type), source, "unmatched history sync chunk: storing");
+    let store = store.clone();
+    let embed_notify = embed_notify.clone();
+    tokio::spawn(async move {
+        store_unmatched_history(lazy, source, &store, &embed_notify).await;
+    });
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+// Test helper: build a minimal test bridge with an embedder.
+// Marked cfg(test) but pub(crate) so it's accessible from other test modules.
+#[cfg(test)]
+pub(crate) async fn build_test_bridge_with_embedder(
+    db_path: &std::path::Path,
+    embedder: impl crate::embedder::Embedder + 'static,
+) -> WhatsAppBridge {
+    use crate::storage::Store;
+    use parking_lot::Mutex as ParkingMutex;
+    use std::sync::Arc;
+    use tokio::sync::watch;
+    use tokio_util::sync::CancellationToken;
+
+    let cancel = CancellationToken::new();
+    let (_state_tx, state_rx) = watch::channel(BridgeState::Disconnected);
+    let (_qr_tx, qr_rx) = watch::channel::<Option<String>>(None);
+    let outbound_notify = Arc::new(tokio::sync::Notify::new());
+    let backfill_notify = Arc::new(tokio::sync::Notify::new());
+    let embed_notify = Arc::new(tokio::sync::Notify::new());
+    let client_handle: Arc<ParkingMutex<Option<Arc<Client>>>> =
+        Arc::new(ParkingMutex::new(None));
+    let rr_tx = spawn_scheduler(None, 200);
+    let msg_cache: MsgCache = Arc::new(ParkingMutex::new(BoundedMsgCache::new(128)));
+    let send_pacer = Arc::new(SendPacer::with_burst(0, 1));
+    let subscribed_presence: Arc<DashSet<String>> = Arc::new(DashSet::new());
+    let group_cache: GroupCacheHandle = Arc::new(ParkingMutex::new(GroupCache::new()));
+    let (event_tx, _event_rx) = crate::bridge_events::new_event_bus();
+    let store = Store::new(&db_path).expect("failed to open test DB");
+    let metrics = Arc::new(BridgeMetrics::new());
+    let embedder_handle = Arc::new(ParkingMutex::new(Some(
+        Arc::new(embedder) as Arc<dyn crate::embedder::Embedder>
+    )));
+
+    WhatsAppBridge {
+        outbound_notify,
+        backfill_notify,
+        embed_notify,
+        state_rx,
+        qr_rx,
+        cancel,
+        client_handle,
+        rr_tx,
+        msg_cache,
+        store,
+        metrics,
+        send_pacer,
+        subscribed_presence,
+        event_tx,
+        group_cache,
+        backfill_cooldown_secs: 300,
+        backfill_queue_depth: 100,
+        backfill_max_messages: 10000,
+        embedder: embedder_handle,
+        db_path: db_path.to_path_buf(),
+        semantic_min_score: 0.3,
+        semantic_scan_cap: 50_000,
+        semantic_query_timeout: Duration::from_secs(20),
+        semantic_cooldown: Arc::new(crate::embed_drain::SemanticCooldown::new()),
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::embedder::Embedder;
 
     #[test]
     fn test_normalize_phone() {
@@ -3941,6 +5947,36 @@ mod tests {
         assert_eq!(normalize_phone("+1 (555) 123-4567"), "15551234567");
         assert_eq!(normalize_phone("+44 20 7946 0958"), "442079460958");
         assert_eq!(normalize_phone(""), "");
+    }
+
+    #[test]
+    fn test_resolve_device_name_unpaired_uses_configured_and_persists_it() {
+        let (name, to_store) = resolve_device_name(false, None, "my-device");
+        assert_eq!(name, "my-device");
+        assert_eq!(to_store, Some("my-device".to_string()));
+    }
+
+    #[test]
+    fn test_resolve_device_name_unpaired_empty_env_falls_back_to_default() {
+        // main.rs substitutes BridgeConfig's "whatsrust" default before calling this
+        // function when WHATSRUST_DEVICE_NAME is unset/blank — simulate that input here.
+        let (name, to_store) = resolve_device_name(false, None, "whatsrust");
+        assert_eq!(name, "whatsrust");
+        assert_eq!(to_store, Some("whatsrust".to_string()));
+    }
+
+    #[test]
+    fn test_resolve_device_name_paired_with_stored_ignores_configured() {
+        let (name, to_store) = resolve_device_name(true, Some("OldPhone"), "NewConfiguredName");
+        assert_eq!(name, "OldPhone", "a stored name must win over a different configured value");
+        assert_eq!(to_store, None, "nothing new to persist — the stored name is unchanged");
+    }
+
+    #[test]
+    fn test_resolve_device_name_paired_without_stored_backfills_habb() {
+        let (name, to_store) = resolve_device_name(true, None, "whatever");
+        assert_eq!(name, "Habb", "legacy sessions paired before this feature always used Habb");
+        assert_eq!(to_store, Some("Habb".to_string()));
     }
 
     #[test]
@@ -4235,5 +6271,3588 @@ mod tests {
         let path2 = std::path::Path::new("report.pdf");
         let safe2 = path2.file_name().and_then(|n| n.to_str()).unwrap_or("file");
         assert_eq!(safe2, "report.pdf");
+    }
+
+    // -------------------------------------------------------------------
+    // embeddable_text() — M2.2.1 per-variant classification (ADR 0016)
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn test_embeddable_text_text_body() {
+        let content = InboundContent::Text { body: "hello world".into(), link_preview: None };
+        assert_eq!(content.embeddable_text(), Some("hello world".to_string()));
+    }
+
+    #[test]
+    fn test_embeddable_text_text_empty_is_none() {
+        let content = InboundContent::Text { body: String::new(), link_preview: None };
+        assert_eq!(content.embeddable_text(), None);
+    }
+
+    #[test]
+    fn test_embeddable_text_text_leading_bracket_not_stripped() {
+        // A genuine text message that happens to start with '[' must still embed verbatim —
+        // classification never confuses real text with a synthetic display_text() label.
+        let content = InboundContent::Text { body: "[URGENT] call me".into(), link_preview: None };
+        assert_eq!(content.embeddable_text(), Some("[URGENT] call me".to_string()));
+    }
+
+    #[test]
+    fn test_embeddable_text_image_with_caption() {
+        let content = InboundContent::Image {
+            data: Arc::from(vec![1u8, 2, 3]),
+            mime: "image/jpeg".into(),
+            caption: Some("sunset at the beach".into()),
+            width: None,
+            height: None,
+        };
+        // Bare caption only — NOT the "[image 3B] ..." display_text() label.
+        assert_eq!(content.embeddable_text(), Some("sunset at the beach".to_string()));
+        assert!(!content.display_text().eq(content.embeddable_text().as_deref().unwrap_or("")));
+    }
+
+    #[test]
+    fn test_embeddable_text_image_without_caption_is_none() {
+        let content = InboundContent::Image {
+            data: Arc::from(vec![1u8, 2, 3]),
+            mime: "image/jpeg".into(),
+            caption: None,
+            width: None,
+            height: None,
+        };
+        assert_eq!(content.embeddable_text(), None);
+    }
+
+    #[test]
+    fn test_embeddable_text_video_with_caption() {
+        let content = InboundContent::Video {
+            data: Arc::from(vec![1u8, 2, 3]),
+            mime: "video/mp4".into(),
+            caption: Some("vacation clip".into()),
+            seconds: Some(10),
+            width: None,
+            height: None,
+            is_gif: false,
+        };
+        assert_eq!(content.embeddable_text(), Some("vacation clip".to_string()));
+    }
+
+    #[test]
+    fn test_embeddable_text_video_without_caption_is_none() {
+        let content = InboundContent::Video {
+            data: Arc::from(vec![1u8, 2, 3]),
+            mime: "video/mp4".into(),
+            caption: None,
+            seconds: Some(10),
+            width: None,
+            height: None,
+            is_gif: true,
+        };
+        assert_eq!(content.embeddable_text(), None);
+    }
+
+    #[test]
+    fn test_embeddable_text_document_with_caption() {
+        let content = InboundContent::Document {
+            data: Arc::from(vec![1u8, 2, 3]),
+            mime: "application/pdf".into(),
+            filename: "report.pdf".into(),
+            caption: Some("Q3 numbers".into()),
+            page_count: Some(5),
+        };
+        assert_eq!(content.embeddable_text(), Some("Q3 numbers".to_string()));
+    }
+
+    #[test]
+    fn test_embeddable_text_document_without_caption_is_none() {
+        let content = InboundContent::Document {
+            data: Arc::from(vec![1u8, 2, 3]),
+            mime: "application/pdf".into(),
+            filename: "report.pdf".into(),
+            caption: None,
+            page_count: None,
+        };
+        assert_eq!(content.embeddable_text(), None);
+    }
+
+    #[test]
+    fn test_embeddable_text_audio_is_always_none() {
+        let content = InboundContent::Audio {
+            data: Arc::from(vec![1u8, 2, 3]),
+            mime: "audio/ogg".into(),
+            seconds: Some(5),
+            is_voice: true,
+        };
+        assert_eq!(content.embeddable_text(), None);
+    }
+
+    #[test]
+    fn test_embeddable_text_sticker_is_always_none() {
+        // Even with sticker_emoji (alt-text) set, stickers are never embeddable (ADR 0016).
+        let content = InboundContent::Sticker {
+            data: Arc::from(vec![1u8, 2, 3]),
+            mime: "image/webp".into(),
+            is_animated: false,
+            sticker_emoji: Some("😀".into()),
+        };
+        assert_eq!(content.embeddable_text(), None);
+    }
+
+    #[test]
+    fn test_embeddable_text_poll_created_joins_question_and_options() {
+        let content = InboundContent::PollCreated {
+            question: "question".into(),
+            options: vec!["opt1".into(), "opt2".into()],
+            selectable_count: 1,
+        };
+        assert_eq!(content.embeddable_text(), Some("question | opt1 | opt2".to_string()));
+    }
+
+    #[test]
+    fn test_embeddable_text_poll_created_no_options() {
+        let content = InboundContent::PollCreated {
+            question: "question only".into(),
+            options: vec![],
+            selectable_count: 1,
+        };
+        assert_eq!(content.embeddable_text(), Some("question only".to_string()));
+    }
+
+    #[test]
+    fn test_embeddable_text_poll_vote_is_none() {
+        let content = InboundContent::PollVote {
+            poll_id: "p1".into(),
+            selected_options: vec!["opt1".into()],
+        };
+        assert_eq!(content.embeddable_text(), None);
+    }
+
+    #[test]
+    fn test_embeddable_text_contact_display_name() {
+        let content = InboundContent::Contact {
+            display_name: "Jane Doe".into(),
+            vcard: "BEGIN:VCARD...".into(),
+            additional_contacts: vec![],
+        };
+        assert_eq!(content.embeddable_text(), Some("Jane Doe".to_string()));
+    }
+
+    #[test]
+    fn test_embeddable_text_contact_empty_display_name_is_none() {
+        // upstream defaults display_name via unwrap_or_default(), so "" is reachable — an empty
+        // name is not genuine NL (ADR 0016).
+        let content = InboundContent::Contact {
+            display_name: String::new(),
+            vcard: "BEGIN:VCARD...".into(),
+            additional_contacts: vec![],
+        };
+        assert_eq!(content.embeddable_text(), None);
+    }
+
+    #[test]
+    fn test_embeddable_text_image_some_empty_caption_is_none() {
+        // caption is Option<String>; Some("") is reachable and must not be treated as embeddable.
+        let content = InboundContent::Image {
+            data: Arc::from(vec![1u8, 2, 3]),
+            mime: "image/jpeg".into(),
+            caption: Some(String::new()),
+            width: None,
+            height: None,
+        };
+        assert_eq!(content.embeddable_text(), None);
+    }
+
+    #[test]
+    fn test_embeddable_text_location_with_name() {
+        let content = InboundContent::Location {
+            lat: 32.1,
+            lon: 34.8,
+            name: Some("Home".into()),
+            address: None,
+            url: None,
+            is_live: false,
+        };
+        assert_eq!(content.embeddable_text(), Some("Home".to_string()));
+    }
+
+    #[test]
+    fn test_embeddable_text_location_without_name_is_none() {
+        let content = InboundContent::Location {
+            lat: 32.1,
+            lon: 34.8,
+            name: None,
+            address: None,
+            url: None,
+            is_live: false,
+        };
+        assert_eq!(content.embeddable_text(), None);
+    }
+
+    #[test]
+    fn test_embeddable_text_location_empty_name_is_none() {
+        let content = InboundContent::Location {
+            lat: 32.1,
+            lon: 34.8,
+            name: Some(String::new()),
+            address: None,
+            url: None,
+            is_live: false,
+        };
+        assert_eq!(content.embeddable_text(), None);
+    }
+
+    #[test]
+    fn test_embeddable_text_reaction_added_is_none() {
+        let content = InboundContent::ReactionAdded {
+            target_id: "m1".into(),
+            emoji: "👍".into(),
+            target_sender: None,
+        };
+        assert_eq!(content.embeddable_text(), None);
+    }
+
+    #[test]
+    fn test_embeddable_text_reaction_removed_is_none() {
+        let content = InboundContent::ReactionRemoved { target_id: "m1".into(), target_sender: None };
+        assert_eq!(content.embeddable_text(), None);
+    }
+
+    #[test]
+    fn test_embeddable_text_edit_is_none() {
+        // Edit carries real text (new_text) but ADR 0016 explicitly places it in "skipped".
+        let content = InboundContent::Edit {
+            target_id: "m1".into(),
+            new_text: "corrected message".into(),
+            mentions: vec![],
+        };
+        assert_eq!(content.embeddable_text(), None);
+    }
+
+    #[test]
+    fn test_embeddable_text_revoke_is_none() {
+        let content = InboundContent::Revoke { target_id: "m1".into() };
+        assert_eq!(content.embeddable_text(), None);
+    }
+
+    #[test]
+    fn test_embeddable_text_delivery_receipt_is_none() {
+        let content = InboundContent::DeliveryReceipt {
+            message_ids: vec!["m1".into()],
+            status: crate::bridge_events::DeliveryStatus::Delivered,
+            chat_jid: "chat@s.whatsapp.net".into(),
+            sender: "s@s.whatsapp.net".into(),
+        };
+        assert_eq!(content.embeddable_text(), None);
+    }
+
+    // -------------------------------------------------------------------
+    // embed_status() — code-review fix pass: direct coverage of the
+    // classification helper across all 15 InboundContent variants (ADR
+    // 0016/0038). The write-site glue path (construct → embed_status() →
+    // insert_message → read back) is covered separately in
+    // storage.rs::test_insert_message_embed_status_classification_matrix.
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn test_embed_status_matches_embeddable_text_for_all_variants() {
+        let pending: Vec<InboundContent> = vec![
+            InboundContent::Text { body: "hello".into(), link_preview: None },
+            InboundContent::Image {
+                data: Arc::from(vec![1u8]),
+                mime: "image/jpeg".into(),
+                caption: Some("cap".into()),
+                width: None,
+                height: None,
+            },
+            InboundContent::Video {
+                data: Arc::from(vec![1u8]),
+                mime: "video/mp4".into(),
+                caption: Some("cap".into()),
+                seconds: None,
+                width: None,
+                height: None,
+                is_gif: false,
+            },
+            InboundContent::Document {
+                data: Arc::from(vec![1u8]),
+                mime: "application/pdf".into(),
+                filename: "f.pdf".into(),
+                caption: Some("cap".into()),
+                page_count: None,
+            },
+            InboundContent::PollCreated { question: "q".into(), options: vec![], selectable_count: 1 },
+            InboundContent::Contact {
+                display_name: "Jane".into(),
+                vcard: "V".into(),
+                additional_contacts: vec![],
+            },
+            InboundContent::Location {
+                lat: 1.0,
+                lon: 1.0,
+                name: Some("Home".into()),
+                address: None,
+                url: None,
+                is_live: false,
+            },
+        ];
+        for c in &pending {
+            assert_eq!(c.embed_status(), "pending", "expected pending for {}", c.kind());
+        }
+
+        let skipped: Vec<InboundContent> = vec![
+            InboundContent::Image {
+                data: Arc::from(vec![1u8]),
+                mime: "image/jpeg".into(),
+                caption: None,
+                width: None,
+                height: None,
+            },
+            InboundContent::Video {
+                data: Arc::from(vec![1u8]),
+                mime: "video/mp4".into(),
+                caption: None,
+                seconds: None,
+                width: None,
+                height: None,
+                is_gif: false,
+            },
+            InboundContent::Document {
+                data: Arc::from(vec![1u8]),
+                mime: "application/pdf".into(),
+                filename: "f.pdf".into(),
+                caption: None,
+                page_count: None,
+            },
+            InboundContent::Audio {
+                data: Arc::from(vec![1u8]),
+                mime: "audio/ogg".into(),
+                seconds: None,
+                is_voice: false,
+            },
+            InboundContent::Sticker {
+                data: Arc::from(vec![1u8]),
+                mime: "image/webp".into(),
+                is_animated: false,
+                sticker_emoji: None,
+            },
+            InboundContent::Location {
+                lat: 1.0,
+                lon: 1.0,
+                name: None,
+                address: None,
+                url: None,
+                is_live: false,
+            },
+            InboundContent::ReactionAdded { target_id: "m1".into(), emoji: "👍".into(), target_sender: None },
+            InboundContent::ReactionRemoved { target_id: "m1".into(), target_sender: None },
+            InboundContent::Edit { target_id: "m1".into(), new_text: "x".into(), mentions: vec![] },
+            InboundContent::Revoke { target_id: "m1".into() },
+            InboundContent::PollVote { poll_id: "p1".into(), selected_options: vec![] },
+            InboundContent::DeliveryReceipt {
+                message_ids: vec!["m1".into()],
+                status: crate::bridge_events::DeliveryStatus::Delivered,
+                chat_jid: "c@s.whatsapp.net".into(),
+                sender: "s@s.whatsapp.net".into(),
+            },
+        ];
+        for c in &skipped {
+            assert_eq!(c.embed_status(), "skipped", "expected skipped for {}", c.kind());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_active_model_id_returns_configured_embedder_model() {
+        // Critical 2 fix: active_model_id() must return the real model ID when an embedder
+        // is configured, not None. This enables the M2.3.8 circuit breaker in production.
+        use crate::embedder::FakeEmbedder;
+
+        // Create a minimal embedder handle and populate it with a fake embedder.
+        let embedder_handle: Arc<ParkingMutex<Option<Arc<dyn crate::embedder::Embedder>>>> =
+            Arc::new(ParkingMutex::new(None));
+        let fake_embedder = Arc::new(FakeEmbedder::new("test-model-123", 8)) as Arc<dyn crate::embedder::Embedder>;
+        *embedder_handle.lock() = Some(fake_embedder.clone());
+
+        // Build a minimal WhatsAppBridge stub to test the accessor.
+        let temp_dir = std::env::temp_dir().join("test_active_model_id");
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let db_path = temp_dir.join("test.db");
+        let _ = std::fs::remove_file(&db_path);
+
+        let (state_tx, state_rx) = watch::channel(BridgeState::Disconnected);
+        let (qr_tx, qr_rx) = watch::channel::<Option<String>>(None);
+        let outbound_notify = Arc::new(tokio::sync::Notify::new());
+        let backfill_notify = Arc::new(tokio::sync::Notify::new());
+        let embed_notify = Arc::new(tokio::sync::Notify::new());
+        let client_handle: Arc<ParkingMutex<Option<Arc<Client>>>> = Arc::new(ParkingMutex::new(None));
+        let cancel = CancellationToken::new();
+        let rr_tx = spawn_scheduler(None, 200);
+        let msg_cache: MsgCache = Arc::new(ParkingMutex::new(BoundedMsgCache::new(MSG_CACHE_CAP)));
+        let send_pacer = Arc::new(SendPacer::with_burst(0, 1));
+        let subscribed_presence: Arc<DashSet<String>> = Arc::new(DashSet::new());
+        let group_cache: GroupCacheHandle = Arc::new(ParkingMutex::new(GroupCache::new()));
+        let (event_tx, _event_rx) = crate::bridge_events::new_event_bus();
+        let store = Store::new(&db_path).expect("failed to open test DB");
+        let metrics = Arc::new(BridgeMetrics::new());
+
+        let bridge = WhatsAppBridge {
+            outbound_notify,
+            backfill_notify,
+            embed_notify,
+            state_rx,
+            qr_rx,
+            cancel,
+            client_handle,
+            rr_tx,
+            msg_cache,
+            store,
+            metrics,
+            send_pacer,
+            subscribed_presence,
+            event_tx,
+            group_cache,
+            backfill_cooldown_secs: 300,
+            backfill_queue_depth: 100,
+            backfill_max_messages: 10000,
+            embedder: embedder_handle,
+            db_path: db_path.to_path_buf(),
+            semantic_min_score: 0.25,
+            semantic_scan_cap: 50_000,
+            semantic_query_timeout: Duration::from_secs(20),
+            semantic_cooldown: Arc::new(crate::embed_drain::SemanticCooldown::new()),
+        };
+
+        // The critical assertion: active_model_id() returns the configured model ID.
+        let model_id = bridge.active_model_id();
+        assert_eq!(
+            model_id,
+            Some("test-model-123".to_string()),
+            "active_model_id() should return the configured embedder's model ID, not None"
+        );
+
+        // Also verify None when no embedder is configured.
+        *bridge.embedder.lock() = None;
+        let none_id = bridge.active_model_id();
+        assert_eq!(
+            none_id,
+            None,
+            "active_model_id() should return None when no embedder is configured"
+        );
+
+        // Clean up
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    // --- M2.4.3: semantic search integration tests ---
+
+    #[tokio::test]
+    async fn test_search_semantic_rerank_differs_from_bm25() {
+        // (a) All vectored → cosine order differs from BM25.
+        let dir = std::env::temp_dir().join(format!("test_semantic_rerank_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test.db");
+        let store = Store::new(&db_path).expect("test DB");
+
+        // Insert 3 messages that all contain the query word "fruit" so FTS5 matches all.
+        // Query: "fruit"
+        // msg1: "fruit apple" (contains query)
+        // msg2: "fruit banana" (contains query)
+        // msg3: "fruit orange" (contains query)
+        store
+            .insert_message(
+                "chat@s.whatsapp.net",
+                "sender@s.whatsapp.net",
+                "msg1",
+                "text",
+                Some("fruit apple"),
+                1000,
+                false,
+                "test",
+                "pending",
+            )
+            .await
+            .unwrap();
+        store
+            .insert_message(
+                "chat@s.whatsapp.net",
+                "sender@s.whatsapp.net",
+                "msg2",
+                "text",
+                Some("fruit banana"),
+                1001,
+                false,
+                "test",
+                "pending",
+            )
+            .await
+            .unwrap();
+        store
+            .insert_message(
+                "chat@s.whatsapp.net",
+                "sender@s.whatsapp.net",
+                "msg3",
+                "text",
+                Some("fruit orange"),
+                1002,
+                false,
+                "test",
+                "pending",
+            )
+            .await
+            .unwrap();
+
+        // Write embeddings: query "fruit" will be [0.1, 0.1, 0.1] (by FakeEmbedder for single text, i=0 → 0.1*1).
+        // Design vectors so cosine similarity with [0.1, 0.1, 0.1] differs:
+        // msg1 vector: [1.0, 1.0, 1.0] (high cosine: parallel to query)
+        // msg2 vector: [1.0, 0.0, 0.0] (medium cosine: partially aligned)
+        // msg3 vector: [0.0, 1.0, 0.0] (medium cosine: partially aligned, different axis)
+        let fake = crate::embedder::FakeEmbedder::new("test-model", 3);
+        let model_id = fake.model_info().model_id.clone();
+
+        store
+            .write_embedding_batch(
+                &["msg1".to_string(), "msg2".to_string(), "msg3".to_string()],
+                &model_id,
+                3,
+                &[
+                    vec![1.0, 1.0, 1.0],
+                    vec![1.0, 0.0, 0.0],
+                    vec![0.0, 1.0, 0.0],
+                ],
+            )
+            .await
+            .unwrap();
+
+        // Build a test bridge with the fake embedder.
+        let bridge = build_test_bridge_with_embedder(&db_path, fake).await;
+
+        // Search for "fruit" — FTS5 will match all 3 messages.
+        // Semantic rerank will reorder by cosine similarity.
+        let results = bridge.search(None, "fruit", 10, None).await.unwrap();
+
+        // All 3 messages should be returned (all vectored, all match FTS5).
+        assert_eq!(results.len(), 3, "all 3 messages should be returned");
+
+        // msg1 should be first (highest cosine similarity with query vector).
+        assert_eq!(results[0].message_id, "msg1");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_search_partial_coverage_keeps_unvectored() {
+        // (b) Partial coverage → unvectored candidates survive after the reranked subset.
+        let dir = std::env::temp_dir().join(format!("test_partial_coverage_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test.db");
+        let store = Store::new(&db_path).expect("test DB");
+
+        // Insert 3 messages
+        for i in 1..=3 {
+            store
+                .insert_message(
+                    "chat@s.whatsapp.net",
+                    "sender@s.whatsapp.net",
+                    &format!("msg{}", i),
+                    "text",
+                    Some(&format!("text {}", i)),
+                    1000 + i as i64,
+                    false,
+                    "test",
+                    "pending",
+                )
+                .await
+                .unwrap();
+        }
+
+        // Write embeddings for msg1 and msg3 only (msg2 is unvectored).
+        let fake = crate::embedder::FakeEmbedder::new("test-model", 2);
+        let model_id = fake.model_info().model_id.clone();
+
+        store
+            .write_embedding_batch(
+                &["msg1".to_string(), "msg3".to_string()],
+                &model_id,
+                2,
+                &[vec![0.9, 0.1], vec![0.1, 0.9]],
+            )
+            .await
+            .unwrap();
+
+        let bridge = build_test_bridge_with_embedder(&db_path, fake).await;
+
+        let results = bridge.search(None, "text", 10, None).await.unwrap();
+
+        // All 3 messages should be returned (unvectored msg2 is NOT dropped).
+        assert_eq!(results.len(), 3, "unvectored message should not be dropped");
+
+        // Check that msg2 is present
+        let msg2_present = results.iter().any(|r| r.message_id == "msg2");
+        assert!(msg2_present, "unvectored msg2 should be present in results");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_search_recall_width_at_small_limit() {
+        // (c) At small limit, recall_width = max(200, limit) surfaces a message BM25-ranked
+        // OUTSIDE the top-limit but semantically most similar. This is ONLY possible if
+        // recall was widened beyond limit. With the old `min(200, limit)` bug, that message
+        // would never be recalled → can't appear in results.
+        //
+        // Setup: 20 messages all matching query "search", but with different BM25 ranks:
+        //   - msg1-msg10: "search" (short → high BM25)
+        //   - msg11-msg14: "search word" (medium → medium BM25)
+        //   - needle (msg15): "search <100 filler words>" (long → LOW BM25, rank ~15)
+        //   - msg16-msg20: "search test" (medium → medium BM25)
+        //
+        // Needle has the vector MOST similar to query (cosine=1), but BM25 ranks it ~15th.
+        // Request limit=5. Assert needle IS in results (proves recall_width pulled it in).
+        let dir = std::env::temp_dir().join(format!("test_recall_width_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test.db");
+        let store = Store::new(&db_path).expect("test DB");
+
+        // Insert 10 short messages (high BM25 rank)
+        for i in 1..=10 {
+            store
+                .insert_message(
+                    "chat@s.whatsapp.net",
+                    "sender@s.whatsapp.net",
+                    &format!("msg{}", i),
+                    "text",
+                    Some("search"),
+                    1000 + i as i64,
+                    false,
+                    "test",
+                    "pending",
+                )
+                .await
+                .unwrap();
+        }
+
+        // Insert 4 medium messages (medium BM25 rank)
+        for i in 11..=14 {
+            store
+                .insert_message(
+                    "chat@s.whatsapp.net",
+                    "sender@s.whatsapp.net",
+                    &format!("msg{}", i),
+                    "text",
+                    Some("search word"),
+                    1000 + i as i64,
+                    false,
+                    "test",
+                    "pending",
+                )
+                .await
+                .unwrap();
+        }
+
+        // Insert needle: long message (LOW BM25 rank ~15, but highest cosine)
+        let filler = " filler".repeat(100);
+        store
+            .insert_message(
+                "chat@s.whatsapp.net",
+                "sender@s.whatsapp.net",
+                "needle",
+                "text",
+                Some(&format!("search{}", filler)),
+                1015,
+                false,
+                "test",
+                "pending",
+            )
+            .await
+            .unwrap();
+
+        // Insert 5 more medium messages
+        for i in 16..=20 {
+            store
+                .insert_message(
+                    "chat@s.whatsapp.net",
+                    "sender@s.whatsapp.net",
+                    &format!("msg{}", i),
+                    "text",
+                    Some("search test"),
+                    1000 + i as i64,
+                    false,
+                    "test",
+                    "pending",
+                )
+                .await
+                .unwrap();
+        }
+
+        // Query "search" → FakeEmbedder → [0.1, 0.1, 0.1]
+        // Give needle the vector most similar to query: [1.0, 1.0, 1.0] (cosine = 1.0)
+        // Give others lower-cosine vectors
+        let fake = crate::embedder::FakeEmbedder::new("test-model", 3);
+        let model_id = fake.model_info().model_id.clone();
+
+        let mut message_ids = Vec::new();
+        let mut vectors = Vec::new();
+
+        for i in 1..=10 {
+            message_ids.push(format!("msg{}", i));
+            vectors.push(vec![0.1, 0.0, 0.0]); // low cosine with [0.1, 0.1, 0.1]
+        }
+        for i in 11..=14 {
+            message_ids.push(format!("msg{}", i));
+            vectors.push(vec![0.0, 0.1, 0.0]); // low cosine
+        }
+        message_ids.push("needle".to_string());
+        vectors.push(vec![1.0, 1.0, 1.0]); // HIGH cosine (parallel to query)
+        for i in 16..=20 {
+            message_ids.push(format!("msg{}", i));
+            vectors.push(vec![0.0, 0.0, 0.1]); // low cosine
+        }
+
+        store
+            .write_embedding_batch(&message_ids, &model_id, 3, &vectors)
+            .await
+            .unwrap();
+
+        let bridge = build_test_bridge_with_embedder(&db_path, fake).await;
+
+        // Request limit=5 (well under needle's BM25 rank of ~15).
+        // With recall_width = max(200, 5) = 200, needle is recalled and reranked to top.
+        // With recall_width = min(200, 5) = 5, needle is never recalled → can't appear.
+        let results = bridge.search(None, "search", 5, None).await.unwrap();
+
+        // Assert needle is in the results (proves recall was widened beyond limit).
+        let needle_present = results.iter().any(|r| r.message_id == "needle");
+        assert!(
+            needle_present,
+            "needle (BM25 rank ~15, highest cosine) should appear in top-5 results, proving recall_width > limit"
+        );
+
+        // Ideally needle should be first (highest cosine), but we'll just assert presence.
+        // (BM25 rank ~15 > limit=5, so with min(200,5)=5 it would never be recalled.)
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_search_fallback_zero_embeddings() {
+        // (d) Zero embeddings → identical to M1.3 lexical.
+        let dir = std::env::temp_dir().join(format!("test_fallback_zero_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test.db");
+        let store = Store::new(&db_path).expect("test DB");
+
+        // Insert 2 messages
+        store
+            .insert_message(
+                "chat@s.whatsapp.net",
+                "sender@s.whatsapp.net",
+                "msg1",
+                "text",
+                Some("hello world"),
+                1000,
+                false,
+                "test",
+                "pending",
+            )
+            .await
+            .unwrap();
+        store
+            .insert_message(
+                "chat@s.whatsapp.net",
+                "sender@s.whatsapp.net",
+                "msg2",
+                "text",
+                Some("goodbye world"),
+                1001,
+                false,
+                "test",
+                "pending",
+            )
+            .await
+            .unwrap();
+
+        // NO embeddings written — semantic search should fallback to lexical.
+        let fake = crate::embedder::FakeEmbedder::new("test-model", 2);
+        let bridge = build_test_bridge_with_embedder(&db_path, fake).await;
+
+        let results = bridge.search(None, "world", 10, None).await.unwrap();
+
+        // Both messages should be returned (lexical FTS5 finds both).
+        assert_eq!(results.len(), 2, "lexical fallback should find both messages");
+
+        // The M1.3 lexical path would return them in BM25 order; this is just confirming
+        // we didn't error out.
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_search_fallback_query_embed_fails() {
+        // (e) Query-embed fails → still returns lexical, no error surfaced.
+        let dir = std::env::temp_dir().join(format!("test_fallback_embed_fail_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test.db");
+        let store = Store::new(&db_path).expect("test DB");
+
+        store
+            .insert_message(
+                "chat@s.whatsapp.net",
+                "sender@s.whatsapp.net",
+                "msg1",
+                "text",
+                Some("test message"),
+                1000,
+                false,
+                "test",
+                "pending",
+            )
+            .await
+            .unwrap();
+
+        // Configure a FakeEmbedder that always fails.
+        let fake = crate::embedder::FakeEmbedder::new("test-model", 2).always_fail();
+        let bridge = build_test_bridge_with_embedder(&db_path, fake).await;
+
+        // Search should fallback to lexical (no error surfaced).
+        let results = bridge.search(None, "test", 10, None).await.unwrap();
+
+        assert_eq!(results.len(), 1, "should fallback to lexical and find the message");
+        assert_eq!(results[0].message_id, "msg1");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- ADR 0041: Hybrid recall tests ---
+
+    #[tokio::test]
+    async fn test_hybrid_recall_cross_language_no_overlap_baseline() {
+        // Flip-check: confirm the old M2.4 behavior (FTS-only recall) returns EMPTY for this query.
+        // This test documents what the OLD code did, before ADR 0041 added vector recall.
+        // It should pass on the current hybrid code by artificially disabling vector recall.
+        let dir = std::env::temp_dir().join(format!("test_cross_lang_baseline_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test.db");
+        let store = Store::new(&db_path).expect("test DB");
+
+        // Same setup as the main test.
+        store
+            .insert_message(
+                "chat@s.whatsapp.net",
+                "sender@s.whatsapp.net",
+                "target",
+                "text",
+                Some("קייטנה מעולה"),
+                1000,
+                false,
+                "test",
+                "pending",
+            )
+            .await
+            .unwrap();
+
+        let fake = crate::embedder::FakeEmbedder::new("test-model", 3);
+        let model_id = fake.model_info().model_id.clone();
+
+        store
+            .write_embedding_batch(
+                &["target".to_string()],
+                &model_id,
+                3,
+                &[vec![0.1, 0.1, 0.1]],
+            )
+            .await
+            .unwrap();
+
+        let mut bridge = build_test_bridge_with_embedder(&db_path, fake).await;
+        // Artificially set scan_cap to 0 to force fallback to M2.4 rerank-only (no vector recall).
+        bridge.semantic_scan_cap = 0;
+
+        // Search for "summer camp" — FTS5 finds nothing (no word overlap).
+        // With scan_cap=0, vector recall is skipped → returns empty (M2.4 behavior).
+        let results = bridge.search(None, "summer camp", 10, None).await.unwrap();
+
+        assert_eq!(results.len(), 0, "M2.4 baseline (FTS-only) should return empty for cross-language query");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_recall_cross_language_no_overlap() {
+        // Key test: FakeEmbedder returns vec![0.1; dim] for all texts, so the query vector
+        // is all-equal components. Seed a target row whose body shares NO words with the query
+        // and whose stored vector is parallel (all-equal components, cosine ≈ 1.0), and a
+        // distractor with an orthogonal vector (cosine ≈ 0.0, below MIN_SCORE). The target
+        // should be returned via vector recall; the distractor should NOT.
+        //
+        // This test MUST FAIL on the current M2.4 code (FTS finds nothing → returns empty).
+        let dir = std::env::temp_dir().join(format!("test_cross_lang_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test.db");
+        let store = Store::new(&db_path).expect("test DB");
+
+        // Query: "summer camp" (no Hebrew/Arabic words).
+        // Target: "קייטנה מעולה" (Hebrew for "excellent summer camp", zero FTS overlap).
+        // Distractor: "בלופי הוא חתול" (Hebrew for "Bloppy is a cat", zero FTS overlap).
+        store
+            .insert_message(
+                "chat@s.whatsapp.net",
+                "sender@s.whatsapp.net",
+                "target",
+                "text",
+                Some("קייטנה מעולה"),
+                1000,
+                false,
+                "test",
+                "pending",
+            )
+            .await
+            .unwrap();
+        store
+            .insert_message(
+                "chat@s.whatsapp.net",
+                "sender@s.whatsapp.net",
+                "distractor",
+                "text",
+                Some("בלופי הוא חתול"),
+                1001,
+                false,
+                "test",
+                "pending",
+            )
+            .await
+            .unwrap();
+
+        // FakeEmbedder returns [0.1; dim] for all inputs, so query vector is [0.1, 0.1, 0.1].
+        // Target vector: parallel to query → [0.1, 0.1, 0.1] (cosine = 1.0).
+        // Distractor vector: orthogonal (alternating +/−) → [0.1, -0.1, 0.1] (cosine ≈ 0.33).
+        // With MIN_SCORE = 0.3, distractor should be admitted (just above threshold).
+        // Let's use a tighter orthogonal: [1.0, -1.0, 0.0] → cosine ≈ 0.0 (below threshold).
+        let fake = crate::embedder::FakeEmbedder::new("test-model", 3);
+        let model_id = fake.model_info().model_id.clone();
+
+        store
+            .write_embedding_batch(
+                &["target".to_string(), "distractor".to_string()],
+                &model_id,
+                3,
+                &[
+                    vec![0.1, 0.1, 0.1],    // parallel to query
+                    vec![1.0, -1.0, 0.0],   // orthogonal (cosine ≈ 0.0)
+                ],
+            )
+            .await
+            .unwrap();
+
+        let bridge = build_test_bridge_with_embedder(&db_path, fake).await;
+
+        // Search for "summer camp" — FTS5 finds nothing (no word overlap).
+        // Vector recall should find both, but only target passes MIN_SCORE.
+        let results = bridge.search(None, "summer camp", 10, None).await.unwrap();
+
+        assert_eq!(results.len(), 1, "only target should pass MIN_SCORE filter");
+        assert_eq!(results[0].message_id, "target", "target should be returned via vector recall");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_recall_lexical_always_kept() {
+        // A lexical hit whose vector scores below MIN_SCORE is still returned.
+        let dir = std::env::temp_dir().join(format!("test_lex_always_kept_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test.db");
+        let store = Store::new(&db_path).expect("test DB");
+
+        // Seed a message that matches FTS5 but has a low cosine score.
+        store
+            .insert_message(
+                "chat@s.whatsapp.net",
+                "sender@s.whatsapp.net",
+                "msg1",
+                "text",
+                Some("fruit apple"),
+                1000,
+                false,
+                "test",
+                "pending",
+            )
+            .await
+            .unwrap();
+
+        let fake = crate::embedder::FakeEmbedder::new("test-model", 3);
+        let model_id = fake.model_info().model_id.clone();
+
+        // Query "fruit" → [0.1, 0.1, 0.1]. msg1 vector: orthogonal → [1.0, -1.0, 0.0] (cosine ≈ 0.0).
+        store
+            .write_embedding_batch(
+                &["msg1".to_string()],
+                &model_id,
+                3,
+                &[vec![1.0, -1.0, 0.0]],
+            )
+            .await
+            .unwrap();
+
+        let bridge = build_test_bridge_with_embedder(&db_path, fake).await;
+
+        let results = bridge.search(None, "fruit", 10, None).await.unwrap();
+
+        // msg1 should be returned (lexical hit, always kept regardless of score).
+        assert_eq!(results.len(), 1, "lexical hit should be kept even with low cosine");
+        assert_eq!(results[0].message_id, "msg1");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_recall_scan_cap_fallback() {
+        // With scan cap set low, vector recall is skipped and behaviour equals M2.4 rerank-only.
+        let dir = std::env::temp_dir().join(format!("test_scan_cap_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test.db");
+        let store = Store::new(&db_path).expect("test DB");
+
+        // Seed 3 messages.
+        for i in 1..=3 {
+            store
+                .insert_message(
+                    "chat@s.whatsapp.net",
+                    "sender@s.whatsapp.net",
+                    &format!("msg{}", i),
+                    "text",
+                    Some(&format!("text {}", i)),
+                    1000 + i as i64,
+                    false,
+                    "test",
+                    "pending",
+                )
+                .await
+                .unwrap();
+        }
+
+        let fake = crate::embedder::FakeEmbedder::new("test-model", 2);
+        let model_id = fake.model_info().model_id.clone();
+
+        // Give all 3 vectors.
+        store
+            .write_embedding_batch(
+                &["msg1".to_string(), "msg2".to_string(), "msg3".to_string()],
+                &model_id,
+                2,
+                &[vec![0.1, 0.1], vec![0.2, 0.2], vec![0.3, 0.3]],
+            )
+            .await
+            .unwrap();
+
+        // Build a bridge with scan_cap = 2 (only 2 vectors allowed).
+        let mut bridge = build_test_bridge_with_embedder(&db_path, fake).await;
+        bridge.semantic_scan_cap = 2;
+
+        // Search for "text" — 3 vectors exceed cap → fallback to M2.4 rerank-only.
+        let results = bridge.search(None, "text", 10, None).await.unwrap();
+
+        // All 3 should be returned (FTS5 finds all, rerank happens on the lexical candidates).
+        assert_eq!(results.len(), 3, "scan cap fallback should still return lexical results");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_recall_no_embedder_unchanged() {
+        // No embedder → behaviour is byte-identical to M1 lexical.
+        let dir = std::env::temp_dir().join(format!("test_no_embedder_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test.db");
+        let store = Store::new(&db_path).expect("test DB");
+
+        store
+            .insert_message(
+                "chat@s.whatsapp.net",
+                "sender@s.whatsapp.net",
+                "msg1",
+                "text",
+                Some("hello world"),
+                1000,
+                false,
+                "test",
+                "pending",
+            )
+            .await
+            .unwrap();
+
+        // Build bridge with no embedder.
+        let bridge = build_test_bridge_without_embedder(&db_path).await;
+
+        let results = bridge.search(None, "world", 10, None).await.unwrap();
+
+        assert_eq!(results.len(), 1, "no embedder → lexical search works");
+        assert_eq!(results[0].message_id, "msg1");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- ADR 0042: bounded query-embed wait + cool-down tests ---
+    //
+    // All of these use `#[tokio::test(start_paused = true)]` so waits up to the 20s default
+    // budget (and the 30s/60s/120s cool-down windows) cost no real wall-clock time.
+
+    #[tokio::test(start_paused = true)]
+    async fn test_search_semantic_slow_but_within_budget_returns_semantic() {
+        // A query embed slower than usual (12s) but within the 20s default budget still
+        // returns semantic results, and the embed is only ever called once (never re-sent).
+        let dir = std::env::temp_dir().join(format!("test_adr0042_slow_within_budget_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test.db");
+        let store = Store::new(&db_path).expect("test DB");
+
+        store
+            .insert_message(
+                "chat@s.whatsapp.net",
+                "sender@s.whatsapp.net",
+                "msg1",
+                "text",
+                Some("completely different words"),
+                1000,
+                false,
+                "test",
+                "pending",
+            )
+            .await
+            .unwrap();
+
+        let fake = crate::embedder::FakeEmbedder::new("test-model", 3)
+            .with_embed_delay(Duration::from_secs(12));
+        let call_counter = fake.embed_call_counter();
+        let model_id = fake.model_info().model_id.clone();
+
+        // Vector-only hit (no shared keyword with "fruit") so a non-empty result proves the
+        // vector recall path actually ran.
+        store
+            .write_embedding_batch(&["msg1".to_string()], &model_id, 3, &[vec![0.1, 0.1, 0.1]])
+            .await
+            .unwrap();
+
+        let bridge = build_test_bridge_with_embedder(&db_path, fake).await;
+
+        let results = bridge.search(None, "fruit", 10, None).await.unwrap();
+
+        assert_eq!(results.len(), 1, "vector-only match should be returned despite the slow embed");
+        assert_eq!(results[0].message_id, "msg1");
+        assert_eq!(call_counter.load(Ordering::SeqCst), 1, "embed must be called exactly once, never re-sent");
+        assert!(!bridge.semantic_cooldown.is_active(), "no cap-hit occurred, no cool-down");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_search_semantic_over_budget_falls_back_and_enters_cooldown() {
+        // A query embed slower than the whole 20s default budget (25s) exhausts it: `search`
+        // falls back to lexical-only AND enters the shared cool-down.
+        let dir = std::env::temp_dir().join(format!("test_adr0042_over_budget_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test.db");
+        let store = Store::new(&db_path).expect("test DB");
+
+        store
+            .insert_message(
+                "chat@s.whatsapp.net",
+                "sender@s.whatsapp.net",
+                "msg1",
+                "text",
+                Some("hello world"),
+                1000,
+                false,
+                "test",
+                "pending",
+            )
+            .await
+            .unwrap();
+
+        let fake = crate::embedder::FakeEmbedder::new("test-model", 3)
+            .with_embed_delay(Duration::from_secs(25));
+        let call_counter = fake.embed_call_counter();
+        let bridge = build_test_bridge_with_embedder(&db_path, fake).await;
+
+        let results = bridge.search(None, "world", 10, None).await.unwrap();
+
+        assert_eq!(results.len(), 1, "lexical fallback should still find the keyword match");
+        assert_eq!(results[0].message_id, "msg1");
+        assert_eq!(call_counter.load(Ordering::SeqCst), 1, "embed is attempted exactly once before the cap-hit");
+        assert!(bridge.semantic_cooldown.is_active(), "exhausting the budget must enter the cool-down");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_search_during_cooldown_skips_embed_instantly() {
+        // Once cooling down, a search must skip health()/embed() entirely: instant lexical
+        // results, and the embed call count must NOT increase.
+        let dir = std::env::temp_dir().join(format!("test_adr0042_cooldown_skips_embed_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test.db");
+        let store = Store::new(&db_path).expect("test DB");
+
+        store
+            .insert_message(
+                "chat@s.whatsapp.net",
+                "sender@s.whatsapp.net",
+                "msg1",
+                "text",
+                Some("hello world"),
+                1000,
+                false,
+                "test",
+                "pending",
+            )
+            .await
+            .unwrap();
+
+        let fake = crate::embedder::FakeEmbedder::new("test-model", 3)
+            .with_embed_delay(Duration::from_secs(25));
+        let call_counter = fake.embed_call_counter();
+        let bridge = build_test_bridge_with_embedder(&db_path, fake).await;
+
+        // First search exhausts the budget and enters the cool-down.
+        let _ = bridge.search(None, "world", 10, None).await.unwrap();
+        assert!(bridge.semantic_cooldown.is_active());
+        assert_eq!(call_counter.load(Ordering::SeqCst), 1);
+
+        // Second search, while still cooling down, must skip health()/embed() entirely —
+        // proven both by the call count staying flat AND by not paying the budget wait.
+        let before = tokio::time::Instant::now();
+        let results = bridge.search(None, "world", 10, None).await.unwrap();
+        let elapsed = tokio::time::Instant::now().saturating_duration_since(before);
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].message_id, "msg1");
+        assert_eq!(call_counter.load(Ordering::SeqCst), 1, "embed must not be called again while cooling down");
+        assert!(elapsed < Duration::from_secs(1), "cool-down search should not pay the budget wait, took {:?}", elapsed);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_search_cooldown_window_elapses_then_retries_and_doubles() {
+        // After the window elapses, semantic is attempted again. Consecutive cap-hits double
+        // the window (30s → 60s → 120s → ...).
+        let dir = std::env::temp_dir().join(format!("test_adr0042_cooldown_doubles_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test.db");
+        let store = Store::new(&db_path).expect("test DB");
+
+        store
+            .insert_message(
+                "chat@s.whatsapp.net",
+                "sender@s.whatsapp.net",
+                "msg1",
+                "text",
+                Some("hello world"),
+                1000,
+                false,
+                "test",
+                "pending",
+            )
+            .await
+            .unwrap();
+
+        // Every embed is far slower than the 20s budget, so every attempt is a cap-hit.
+        let fake = crate::embedder::FakeEmbedder::new("test-model", 3)
+            .with_embed_delay(Duration::from_secs(100));
+        let call_counter = fake.embed_call_counter();
+        let bridge = build_test_bridge_with_embedder(&db_path, fake).await;
+
+        // 1st cap-hit: window=30s (SEMANTIC_COOLDOWN_INITIAL) applied; next_window becomes 60s.
+        bridge.search(None, "world", 10, None).await.unwrap();
+        assert_eq!(call_counter.load(Ordering::SeqCst), 1);
+        assert_eq!(bridge.semantic_cooldown.peek_next_window(), Duration::from_secs(60));
+
+        // Let the 30s window elapse — semantic is attempted again.
+        tokio::time::advance(crate::embed_drain::SEMANTIC_COOLDOWN_INITIAL + Duration::from_secs(1)).await;
+        assert!(!bridge.semantic_cooldown.is_active());
+
+        // 2nd cap-hit: window=60s applied; next_window becomes 120s.
+        bridge.search(None, "world", 10, None).await.unwrap();
+        assert_eq!(call_counter.load(Ordering::SeqCst), 2, "embed is re-attempted once the window elapsed");
+        assert_eq!(bridge.semantic_cooldown.peek_next_window(), Duration::from_secs(120));
+
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert!(!bridge.semantic_cooldown.is_active());
+
+        // 3rd cap-hit: window=120s applied; next_window becomes 240s.
+        bridge.search(None, "world", 10, None).await.unwrap();
+        assert_eq!(bridge.semantic_cooldown.peek_next_window(), Duration::from_secs(240));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_search_health_loading_then_ok_within_budget_returns_semantic() {
+        // `health() == Loading` for 8s (within the 20s budget), then `Ok` → search waits it
+        // out and still returns semantic results.
+        let dir = std::env::temp_dir().join(format!("test_adr0042_loading_then_ok_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test.db");
+        let store = Store::new(&db_path).expect("test DB");
+
+        store
+            .insert_message(
+                "chat@s.whatsapp.net",
+                "sender@s.whatsapp.net",
+                "msg1",
+                "text",
+                Some("completely different words"),
+                1000,
+                false,
+                "test",
+                "pending",
+            )
+            .await
+            .unwrap();
+
+        let fake = crate::embedder::FakeEmbedder::new("test-model", 3)
+            .with_health_loading_for(Duration::from_secs(8));
+        let call_counter = fake.embed_call_counter();
+        let model_id = fake.model_info().model_id.clone();
+
+        store
+            .write_embedding_batch(&["msg1".to_string()], &model_id, 3, &[vec![0.1, 0.1, 0.1]])
+            .await
+            .unwrap();
+
+        let bridge = build_test_bridge_with_embedder(&db_path, fake).await;
+
+        let results = bridge.search(None, "fruit", 10, None).await.unwrap();
+
+        assert_eq!(results.len(), 1, "semantic should kick in once loading finishes within budget");
+        assert_eq!(results[0].message_id, "msg1");
+        assert_eq!(call_counter.load(Ordering::SeqCst), 1);
+        assert!(!bridge.semantic_cooldown.is_active(), "no cap-hit occurred, no cool-down");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_search_health_loading_beyond_budget_falls_back_and_enters_cooldown() {
+        // `health() == Loading` for 30s — longer than the 20s budget — never reaches the
+        // embed call at all: lexical fallback + cool-down, embed count stays at 0.
+        let dir = std::env::temp_dir().join(format!("test_adr0042_loading_beyond_budget_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test.db");
+        let store = Store::new(&db_path).expect("test DB");
+
+        store
+            .insert_message(
+                "chat@s.whatsapp.net",
+                "sender@s.whatsapp.net",
+                "msg1",
+                "text",
+                Some("hello world"),
+                1000,
+                false,
+                "test",
+                "pending",
+            )
+            .await
+            .unwrap();
+
+        let fake = crate::embedder::FakeEmbedder::new("test-model", 3)
+            .with_health_loading_for(Duration::from_secs(30));
+        let call_counter = fake.embed_call_counter();
+        let bridge = build_test_bridge_with_embedder(&db_path, fake).await;
+
+        let results = bridge.search(None, "world", 10, None).await.unwrap();
+
+        assert_eq!(results.len(), 1, "lexical fallback should still find the keyword match");
+        assert_eq!(results[0].message_id, "msg1");
+        assert_eq!(call_counter.load(Ordering::SeqCst), 0, "embed is never called while still loading");
+        assert!(bridge.semantic_cooldown.is_active(), "a cap-hit while loading must still enter the cool-down");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_search_successful_embed_resets_cooldown() {
+        // A successful embed from `search` itself resets the shared cool-down — even one left
+        // active (with a doubled window) by an earlier cap-hit, once that window has elapsed
+        // and `search` tries again.
+        let dir = std::env::temp_dir().join(format!("test_adr0042_reset_via_search_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test.db");
+        let store = Store::new(&db_path).expect("test DB");
+
+        store
+            .insert_message(
+                "chat@s.whatsapp.net",
+                "sender@s.whatsapp.net",
+                "msg1",
+                "text",
+                Some("hello world"),
+                1000,
+                false,
+                "test",
+                "pending",
+            )
+            .await
+            .unwrap();
+
+        // Fast embedder (no delay) — only the shared cool-down's PRIOR state (manufactured
+        // below, as if an earlier slow search had already tripped it) is under test here.
+        let fake = crate::embedder::FakeEmbedder::new("test-model", 3);
+        let bridge = build_test_bridge_with_embedder(&db_path, fake).await;
+
+        bridge.semantic_cooldown.on_cap_hit(); // window=30s applied; next_window becomes 60s
+        assert_ne!(bridge.semantic_cooldown.peek_next_window(), crate::embed_drain::SEMANTIC_COOLDOWN_INITIAL);
+
+        // Let the 30s window elapse so `search` will try the embed again.
+        tokio::time::advance(crate::embed_drain::SEMANTIC_COOLDOWN_INITIAL + Duration::from_secs(1)).await;
+        assert!(!bridge.semantic_cooldown.is_active());
+
+        let results = bridge.search(None, "world", 10, None).await.unwrap();
+        assert_eq!(results.len(), 1);
+
+        assert!(!bridge.semantic_cooldown.is_active());
+        assert_eq!(
+            bridge.semantic_cooldown.peek_next_window(),
+            crate::embed_drain::SEMANTIC_COOLDOWN_INITIAL,
+            "a successful embed from search must reset the doubling window back to baseline"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Sync-send timeout: typed SendTimedOut carrying the still-queued job_id ---
+
+    #[test]
+    fn test_sync_client_timeout_is_strictly_longer_than_sync_send_wait() {
+        // Clients must outlast the daemon's wait so its 504 (job_id, "do not retry") reaches them.
+        assert!(SYNC_CLIENT_TIMEOUT > SYNC_SEND_WAIT);
+    }
+
+    #[test]
+    fn test_send_timed_out_display_states_timeout_job_id_and_do_not_retry() {
+        let msg = SendTimedOut { job_id: 42 }.to_string();
+        assert!(msg.contains("timed out"), "{msg}");
+        assert!(msg.contains(&format!("{}s", SYNC_SEND_WAIT.as_secs())), "{msg}");
+        assert!(msg.contains("job 42"), "{msg}");
+        assert!(msg.contains("still queued") && msg.contains("may still be delivered"), "{msg}");
+        assert!(msg.contains("do not retry"), "{msg}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_enqueue_and_wait_timeout_returns_typed_error_and_leaves_job_queued() {
+        // No outbound worker runs in the test bridge, so no Sent/Failed event ever arrives and
+        // the (virtual-time) wait expires. The job must remain queued and be named in the error.
+        let dir = std::env::temp_dir().join(format!("test_sync_send_timeout_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test.db");
+        let bridge = build_test_bridge_with_embedder(&db_path, crate::embedder::FakeEmbedder::new("test-model", 3)).await;
+
+        let start = tokio::time::Instant::now();
+        let err = bridge
+            .enqueue_and_wait(
+                "1@s.whatsapp.net",
+                crate::outbound::OutboundOpKind::Text,
+                r#"{"text":"hi","mentions":[]}"#,
+                None,
+            )
+            .await
+            .expect_err("no worker, so the wait must time out");
+
+        let timed_out = err.downcast_ref::<SendTimedOut>().expect("error must be a typed SendTimedOut");
+        assert!(start.elapsed() >= SYNC_SEND_WAIT, "must wait the full SYNC_SEND_WAIT before timing out");
+        assert!(err.to_string().contains("do not retry"), "{err}");
+
+        let queued = bridge
+            .store()
+            .claim_next_job()
+            .await
+            .unwrap()
+            .expect("the job must still be queued after the wait times out");
+        assert_eq!(queued.id, timed_out.job_id, "the error must name the job that is still queued");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Helper to build a bridge with no embedder.
+    async fn build_test_bridge_without_embedder(db_path: &std::path::Path) -> WhatsAppBridge {
+        use crate::storage::Store;
+        use parking_lot::Mutex as ParkingMutex;
+        use std::sync::Arc;
+        use tokio::sync::watch;
+        use tokio_util::sync::CancellationToken;
+
+        let cancel = CancellationToken::new();
+        let (_state_tx, state_rx) = watch::channel(BridgeState::Disconnected);
+        let (_qr_tx, qr_rx) = watch::channel::<Option<String>>(None);
+        let outbound_notify = Arc::new(tokio::sync::Notify::new());
+        let backfill_notify = Arc::new(tokio::sync::Notify::new());
+        let embed_notify = Arc::new(tokio::sync::Notify::new());
+        let client_handle: Arc<ParkingMutex<Option<Arc<Client>>>> =
+            Arc::new(ParkingMutex::new(None));
+        let rr_tx = spawn_scheduler(None, 200);
+        let msg_cache: MsgCache = Arc::new(ParkingMutex::new(BoundedMsgCache::new(128)));
+        let send_pacer = Arc::new(SendPacer::with_burst(0, 1));
+        let subscribed_presence: Arc<DashSet<String>> = Arc::new(DashSet::new());
+        let group_cache: GroupCacheHandle = Arc::new(ParkingMutex::new(GroupCache::new()));
+        let (event_tx, _event_rx) = crate::bridge_events::new_event_bus();
+        let store = Store::new(&db_path).expect("failed to open test DB");
+        let metrics = Arc::new(BridgeMetrics::new());
+        let embedder_handle = Arc::new(ParkingMutex::new(None)); // No embedder
+
+        WhatsAppBridge {
+            outbound_notify,
+            backfill_notify,
+            embed_notify,
+            state_rx,
+            qr_rx,
+            cancel,
+            client_handle,
+            rr_tx,
+            msg_cache,
+            store,
+            metrics,
+            send_pacer,
+            subscribed_presence,
+            event_tx,
+            group_cache,
+            backfill_cooldown_secs: 300,
+            backfill_queue_depth: 100,
+            backfill_max_messages: 10000,
+            embedder: embedder_handle,
+            db_path: db_path.to_path_buf(),
+            semantic_min_score: 0.25,
+            semantic_scan_cap: 50_000,
+            semantic_query_timeout: Duration::from_secs(20),
+            semantic_cooldown: Arc::new(crate::embed_drain::SemanticCooldown::new()),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Anchor seeding from archive / read-state syncs, and the fetch wait
+    // -----------------------------------------------------------------------
+
+    type SyncRange = wa::sync_action_value::SyncActionMessageRange;
+    type SyncMessage = wa::sync_action_value::SyncActionMessage;
+
+    /// A range entry with a key. `id`/`ts_secs` of `None` model a sync that omits them.
+    fn sync_msg(id: Option<&str>, from_me: Option<bool>, ts_secs: Option<i64>) -> SyncMessage {
+        SyncMessage {
+            key: Some(wa::MessageKey {
+                id: id.map(str::to_owned),
+                from_me,
+                ..Default::default()
+            }),
+            timestamp: ts_secs,
+        }
+    }
+
+    fn sync_range(messages: Vec<SyncMessage>) -> SyncRange {
+        SyncRange { messages, ..Default::default() }
+    }
+
+    fn jid(s: &str) -> Jid {
+        Jid::from_str(s).unwrap()
+    }
+
+    fn open_seed_store(name: &str) -> (Store, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("test_anchor_seed_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::new(&dir.join("wa.db")).expect("test DB");
+        (store, dir)
+    }
+
+    #[test]
+    fn test_newest_anchor_in_range_newest_key_wins() {
+        let range = sync_range(vec![
+            sync_msg(Some("OLDER"), Some(false), Some(1_000)),
+            sync_msg(Some("NEWEST"), Some(true), Some(3_000)),
+            sync_msg(Some("MIDDLE"), Some(false), Some(2_000)),
+        ]);
+        assert_eq!(
+            newest_anchor_in_range(Some(&range)),
+            Some(RangeAnchor { id: "NEWEST", from_me: true, timestamp_secs: 3_000 }),
+        );
+    }
+
+    #[test]
+    fn test_newest_anchor_in_range_skips_entries_that_cannot_anchor() {
+        let range = sync_range(vec![
+            // Newer than the usable entry, but each lacks something a fetch needs.
+            sync_msg(None, Some(false), Some(9_000)),
+            sync_msg(Some(""), Some(false), Some(9_100)),
+            sync_msg(Some("NO-TS"), Some(false), None),
+            sync_msg(Some("ZERO-TS"), Some(false), Some(0)),
+            SyncMessage { key: None, timestamp: Some(9_200) },
+            sync_msg(Some("USABLE"), Some(false), Some(1_500)),
+        ]);
+        assert_eq!(
+            newest_anchor_in_range(Some(&range)),
+            Some(RangeAnchor { id: "USABLE", from_me: false, timestamp_secs: 1_500 }),
+        );
+    }
+
+    #[test]
+    fn test_newest_anchor_in_range_nothing_usable_gives_none() {
+        assert_eq!(newest_anchor_in_range(None), None);
+        assert_eq!(newest_anchor_in_range(Some(&sync_range(vec![]))), None);
+        let unusable = sync_range(vec![
+            sync_msg(None, None, Some(5)),
+            sync_msg(Some("NO-TS"), None, None),
+        ]);
+        assert_eq!(newest_anchor_in_range(Some(&unusable)), None);
+    }
+
+    #[test]
+    fn test_newest_anchor_in_range_missing_from_me_is_false_and_ties_keep_the_first() {
+        let range = sync_range(vec![
+            sync_msg(Some("FIRST"), None, Some(2_000)),
+            sync_msg(Some("SECOND"), Some(true), Some(2_000)),
+        ]);
+        assert_eq!(
+            newest_anchor_in_range(Some(&range)),
+            Some(RangeAnchor { id: "FIRST", from_me: false, timestamp_secs: 2_000 }),
+        );
+    }
+
+    #[tokio::test]
+    async fn test_seed_anchor_no_cursor_no_message_is_seeded() {
+        let (store, dir) = open_seed_store("fresh");
+        let chat = "15551234567@s.whatsapp.net";
+        let range = sync_range(vec![sync_msg(Some("LAST1"), Some(true), Some(1_792_568_908))]);
+
+        seed_anchor_from_message_range(&store, &jid(chat), Some(&range), "archive").await;
+
+        let cursor = store.get_backfill_cursor(chat).await.unwrap().expect("cursor seeded");
+        assert_eq!(cursor.oldest_msg_id.as_deref(), Some("LAST1"));
+        assert_eq!(cursor.oldest_msg_from_me, Some(true));
+        assert_eq!(cursor.oldest_msg_timestamp_ms, Some(1_792_568_908_000), "seconds become ms");
+        assert!(cursor.more_remain);
+        assert!(!cursor.exhausted);
+        assert_eq!(cursor.last_backfill_at, None, "seeding must not start the cooldown");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_seed_anchor_chat_with_stored_message_is_not_seeded() {
+        let (store, dir) = open_seed_store("stored");
+        let chat = "120363000000000001@g.us";
+        store
+            .insert_inbound(chat, "2@s.whatsapp.net", "STORED1", "text", Some("hi"), 1_700_000_000, false, "pending")
+            .await
+            .unwrap();
+        let range = sync_range(vec![sync_msg(Some("LAST1"), Some(false), Some(1_792_568_908))]);
+
+        seed_anchor_from_message_range(&store, &jid(chat), Some(&range), "mark_read").await;
+
+        assert!(
+            store.get_backfill_cursor(chat).await.unwrap().is_none(),
+            "a chat with a stored message already has an anchor: no cursor row",
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_seed_anchor_usable_cursor_is_unchanged() {
+        let (store, dir) = open_seed_store("usable");
+        let chat = "15551234567@s.whatsapp.net";
+        store
+            .upsert_backfill_cursor(chat, Some("CUR1"), Some(false), Some(5_000_000), false, false, Some(42))
+            .await
+            .unwrap();
+        let before = store.get_backfill_cursor(chat).await.unwrap().unwrap();
+        let range = sync_range(vec![sync_msg(Some("LAST1"), Some(true), Some(1_792_568_908))]);
+
+        seed_anchor_from_message_range(&store, &jid(chat), Some(&range), "unarchive").await;
+
+        let after = store.get_backfill_cursor(chat).await.unwrap().unwrap();
+        assert_eq!(after.oldest_msg_id.as_deref(), Some("CUR1"));
+        assert_eq!(after.oldest_msg_from_me, before.oldest_msg_from_me);
+        assert_eq!(after.oldest_msg_timestamp_ms, Some(5_000_000));
+        assert_eq!(after.more_remain, before.more_remain);
+        assert_eq!(after.exhausted, before.exhausted);
+        assert_eq!(after.last_backfill_at, Some(42));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_seed_anchor_exhausted_cursor_is_unchanged() {
+        let (store, dir) = open_seed_store("exhausted");
+        let chat = "15551234567@s.whatsapp.net";
+        // Exhausted and without an anchor: the strictest case, nothing else stops a seed.
+        store
+            .upsert_backfill_cursor(chat, None, None, None, false, true, Some(42))
+            .await
+            .unwrap();
+        let range = sync_range(vec![sync_msg(Some("LAST1"), Some(true), Some(1_792_568_908))]);
+
+        seed_anchor_from_message_range(&store, &jid(chat), Some(&range), "archive").await;
+
+        let after = store.get_backfill_cursor(chat).await.unwrap().unwrap();
+        assert!(after.exhausted);
+        assert!(!after.more_remain);
+        assert_eq!(after.oldest_msg_id, None);
+        assert_eq!(after.oldest_msg_timestamp_ms, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_seed_anchor_empty_placeholder_cursor_is_seeded() {
+        let (store, dir) = open_seed_store("placeholder");
+        let chat = "15551234567@s.whatsapp.net";
+        // The row older versions left for an empty chat: '' id, NULL timestamp.
+        store
+            .upsert_backfill_cursor(chat, Some(""), None, None, true, false, None)
+            .await
+            .unwrap();
+        let range = sync_range(vec![sync_msg(Some("LAST1"), Some(false), Some(1_792_568_908))]);
+
+        seed_anchor_from_message_range(&store, &jid(chat), Some(&range), "archive").await;
+
+        let cursor = store.get_backfill_cursor(chat).await.unwrap().unwrap();
+        assert_eq!(cursor.oldest_msg_id.as_deref(), Some("LAST1"));
+        assert_eq!(cursor.oldest_msg_from_me, Some(false));
+        assert_eq!(cursor.oldest_msg_timestamp_ms, Some(1_792_568_908_000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_seed_anchor_then_resolve_anchor_returns_the_cursor_anchor() {
+        use crate::backfill::{resolve_anchor, Anchor, AnchorResolution};
+        let (store, dir) = open_seed_store("resolves");
+        let chat = "15551234567@s.whatsapp.net";
+        assert_eq!(resolve_anchor(&store, chat, None).await.unwrap(), AnchorResolution::NoAnchor);
+        let range = sync_range(vec![sync_msg(Some("LAST1"), Some(true), Some(1_792_568_908))]);
+
+        seed_anchor_from_message_range(&store, &jid(chat), Some(&range), "mark_read").await;
+
+        let cursor = store.get_backfill_cursor(chat).await.unwrap();
+        assert_eq!(
+            resolve_anchor(&store, chat, cursor.as_ref()).await.unwrap(),
+            AnchorResolution::Cursor(Anchor {
+                oldest_msg_id: "LAST1".to_owned(),
+                oldest_msg_from_me: true,
+                oldest_msg_timestamp_ms: 1_792_568_908_000,
+            }),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_seed_anchor_without_a_usable_key_writes_nothing() {
+        let (store, dir) = open_seed_store("nokey");
+        let chat = "15551234567@s.whatsapp.net";
+        let unusable = sync_range(vec![sync_msg(None, Some(false), Some(1_792_568_908))]);
+
+        seed_anchor_from_message_range(&store, &jid(chat), None, "archive").await;
+        seed_anchor_from_message_range(&store, &jid(chat), Some(&unusable), "archive").await;
+
+        assert!(store.get_backfill_cursor(chat).await.unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_seed_anchor_keys_the_chat_like_live_messages() {
+        use wacore::store::traits::LidPnMappingEntry;
+        let (store, dir) = open_seed_store("keying");
+        let range = sync_range(vec![sync_msg(Some("LAST1"), Some(false), Some(1_792_568_908))]);
+
+        // A DM the phone names by LID, with a known phone mapping: seeded under the phone JID,
+        // the form live inbound messages are stored under (resolve_chat_jid).
+        store
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: "100000000000001".to_owned(),
+                phone_number: "15551234567".to_owned(),
+                created_at: 1,
+                updated_at: 1,
+                learning_source: "test".to_owned(),
+            })
+            .await
+            .unwrap();
+        seed_anchor_from_message_range(&store, &jid("100000000000001@lid"), Some(&range), "archive").await;
+        assert!(store.get_backfill_cursor("15551234567@s.whatsapp.net").await.unwrap().is_some());
+        assert!(store.get_backfill_cursor("100000000000001@lid").await.unwrap().is_none());
+
+        // A LID with no mapping stays as it is, as for live messages.
+        seed_anchor_from_message_range(&store, &jid("100000000000002@lid"), Some(&range), "archive").await;
+        assert!(store.get_backfill_cursor("100000000000002@lid").await.unwrap().is_some());
+
+        // Groups pass through unchanged.
+        seed_anchor_from_message_range(&store, &jid("120363000000000001@g.us"), Some(&range), "archive").await;
+        assert!(store.get_backfill_cursor("120363000000000001@g.us").await.unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_history_fetch_wait_is_180_seconds_and_the_error_says_so() {
+        assert_eq!(HISTORY_FETCH_WAIT, Duration::from_secs(180));
+        assert_eq!(
+            history_fetch_timeout_error().to_string(),
+            "LiveHistorySource: the phone did not answer within 180 s; it may be asleep or offline: open WhatsApp on the phone, then retry",
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests — unmatched history-sync chunks (ADR 0048)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod history_storage_tests {
+    use super::*;
+    use crate::backfill::{resolve_anchor, Anchor, AnchorResolution};
+    use std::path::Path;
+    use wacore::store::traits::LidPnMappingEntry;
+
+    fn open_store(name: &str) -> (Store, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("test_history_storage_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::new(&dir.join("wa.db")).expect("test DB");
+        (store, dir)
+    }
+
+    fn web(id: &str, remote_jid: &str, from_me: bool, ts_secs: u64, message: wa::Message) -> wa::WebMessageInfo {
+        wa::WebMessageInfo {
+            key: wa::MessageKey {
+                id: Some(id.to_owned()),
+                remote_jid: Some(remote_jid.to_owned()),
+                from_me: Some(from_me),
+                ..Default::default()
+            },
+            message: Some(Box::new(message)),
+            message_timestamp: Some(ts_secs),
+            ..Default::default()
+        }
+    }
+
+    fn msg(id: &str, remote_jid: &str, from_me: bool, ts_secs: u64, body: &str) -> wa::WebMessageInfo {
+        web(id, remote_jid, from_me, ts_secs, wa::Message { conversation: Some(body.to_owned()), ..Default::default() })
+    }
+
+    fn image_message(file_length: u64, caption: Option<&str>) -> wa::Message {
+        wa::Message {
+            image_message: Some(Box::new(wa::message::ImageMessage {
+                mimetype: Some("image/png".to_owned()),
+                caption: caption.map(str::to_owned),
+                file_length: Some(file_length),
+                media_key: Some(vec![1, 2, 3, 4]),
+                direct_path: Some("/v/t62/abc?ccb=11".to_owned()),
+                file_enc_sha256: Some(vec![9, 8, 7]),
+                file_sha256: Some(vec![5, 5]),
+                width: Some(640),
+                height: Some(480),
+                media_key_timestamp: Some(1_700_000_001),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn document_message(file_length: u64, file_name: &str) -> wa::Message {
+        wa::Message {
+            document_message: Some(Box::new(wa::message::DocumentMessage {
+                mimetype: Some("application/pdf".to_owned()),
+                file_name: Some(file_name.to_owned()),
+                file_length: Some(file_length),
+                media_key: Some(vec![6, 6]),
+                direct_path: Some("/v/t62/doc".to_owned()),
+                file_enc_sha256: Some(vec![4]),
+                media_key_timestamp: Some(1_700_000_002),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn conv(id: &str, messages: Vec<wa::WebMessageInfo>) -> wa::Conversation {
+        wa::Conversation {
+            id: id.to_owned(),
+            messages: messages
+                .into_iter()
+                .map(|m| wa::HistorySyncMsg { message: Some(Box::new(m)), ..Default::default() })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn conv_with_pn(id: &str, pn_jid: &str, messages: Vec<wa::WebMessageInfo>) -> wa::Conversation {
+        wa::Conversation { pn_jid: Some(pn_jid.to_owned()), ..conv(id, messages) }
+    }
+
+    fn chunk(conversations: Vec<wa::Conversation>) -> wa::HistorySync {
+        wa::HistorySync { conversations, ..Default::default() }
+    }
+
+    /// The chunk-to-rows steps `store_unmatched_history` runs after decoding it.
+    async fn store_chunk(store: &Store, notify: &tokio::sync::Notify, hs: &wa::HistorySync, source: &str) -> ChunkStored {
+        let conversations = crate::backfill::drain_all_conversations(hs, should_ignore_jid);
+        store_history_batches(store, notify, &conversations, source).await
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Row {
+        chat_jid: String,
+        sender_jid: String,
+        message_id: String,
+        content_kind: String,
+        from_me: bool,
+        source: String,
+        embed_status: String,
+        body_text: Option<String>,
+    }
+
+    fn rows(dir: &Path) -> Vec<Row> {
+        let conn = rusqlite::Connection::open(dir.join("wa.db")).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT chat_jid, sender_jid, message_id, content_kind, from_me, source, embed_status, body_text
+                 FROM messages ORDER BY message_id",
+            )
+            .unwrap();
+        stmt.query_map([], |r| {
+            Ok(Row {
+                chat_jid: r.get(0)?,
+                sender_jid: r.get(1)?,
+                message_id: r.get(2)?,
+                content_kind: r.get(3)?,
+                from_me: r.get::<_, i64>(4)? != 0,
+                source: r.get(5)?,
+                embed_status: r.get(6)?,
+                body_text: r.get(7)?,
+            })
+        })
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap()
+    }
+
+    fn row<'a>(rows: &'a [Row], message_id: &str) -> &'a Row {
+        rows.iter().find(|r| r.message_id == message_id).unwrap_or_else(|| panic!("no stored row {message_id}"))
+    }
+
+    /// All `media_refs` rows, `(message_id, ref)`, plus the `hydrated_path` of each.
+    fn media_refs(dir: &Path) -> Vec<(String, crate::storage::MediaRefRow, Option<String>)> {
+        let conn = rusqlite::Connection::open(dir.join("wa.db")).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT message_id, media_key, direct_path, file_enc_sha256, mimetype, file_length, width, height,
+                        file_name, file_sha256, remote_jid, participant, view_once, media_key_timestamp, hydrated_path
+                 FROM media_refs ORDER BY message_id",
+            )
+            .unwrap();
+        stmt.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                crate::storage::MediaRefRow {
+                    media_key: r.get(1)?,
+                    direct_path: r.get(2)?,
+                    file_enc_sha256: r.get(3)?,
+                    mimetype: r.get(4)?,
+                    file_length: r.get(5)?,
+                    width: r.get(6)?,
+                    height: r.get(7)?,
+                    file_name: r.get(8)?,
+                    file_sha256: r.get(9)?,
+                    remote_jid: r.get(10)?,
+                    participant: r.get(11)?,
+                    view_once: r.get(12)?,
+                    media_key_timestamp: r.get(13)?,
+                },
+                r.get(14)?,
+            ))
+        })
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap()
+    }
+
+    async fn woken(notify: &tokio::sync::Notify) -> bool {
+        tokio::time::timeout(Duration::from_millis(50), notify.notified()).await.is_ok()
+    }
+
+    const PHONE_CHAT: &str = "15557654321@s.whatsapp.net";
+    const GROUP_CHAT: &str = "120363000000000001@g.us";
+
+    #[tokio::test]
+    async fn test_pairing_chunk_rows_are_bootstrap_keyed_like_live_messages() {
+        let (store, dir) = open_store("keying");
+        store
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: "100000000000001".to_owned(),
+                phone_number: "15551234567".to_owned(),
+                created_at: 1,
+                updated_at: 1,
+                learning_source: "test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let mut group_msg = msg("G1", GROUP_CHAT, false, 1_500, "group hello");
+        group_msg.key.participant = Some("15559998888@s.whatsapp.net".to_owned());
+        let hs = chunk(vec![
+            conv(
+                PHONE_CHAT,
+                vec![msg("P1", PHONE_CHAT, false, 1_000, "hi"), msg("P2", PHONE_CHAT, true, 2_000, "yo")],
+            ),
+            conv(GROUP_CHAT, vec![group_msg]),
+            conv("100000000000001@lid", vec![msg("L1", "100000000000001@lid", false, 1_200, "mapped")]),
+            conv("100000000000002@lid", vec![msg("U1", "100000000000002@lid", false, 1_300, "unmapped")]),
+            conv("status@broadcast", vec![msg("S1", "status@broadcast", false, 1_100, "status")]),
+            conv("news@newsletter", vec![msg("N1", "news@newsletter", false, 1_100, "news")]),
+            conv("15550000000@s.whatsapp.net", vec![]),
+        ]);
+        let notify = tokio::sync::Notify::new();
+
+        let stored = store_chunk(&store, &notify, &hs, SOURCE_BOOTSTRAP).await;
+
+        assert_eq!(stored.conversations, 4, "phone DM, group, mapped LID, unmapped LID");
+        assert_eq!(
+            stored.counts,
+            PersistCounts { stored: 5, ..Default::default() },
+        );
+        let rows = rows(&dir);
+        assert_eq!(rows.len(), 5, "status, newsletter and the empty conversation store nothing");
+        assert!(rows.iter().all(|r| r.source == "bootstrap"), "{rows:?}");
+
+        assert_eq!(row(&rows, "P1").chat_jid, PHONE_CHAT);
+        assert!(!row(&rows, "P1").from_me);
+        assert!(row(&rows, "P2").from_me, "from_me is kept");
+        assert_eq!(row(&rows, "G1").chat_jid, GROUP_CHAT);
+        assert_eq!(row(&rows, "G1").sender_jid, "15559998888@s.whatsapp.net", "a group row names its sender");
+        assert_eq!(
+            row(&rows, "L1").chat_jid,
+            "15551234567@s.whatsapp.net",
+            "a mapped @lid DM is stored under the phone JID, like live messages",
+        );
+        assert_eq!(row(&rows, "U1").chat_jid, "100000000000002@lid", "an unmapped @lid stays as it is");
+
+        // The same classification as live ingest: natural-language text is embeddable.
+        assert_eq!(row(&rows, "P1").embed_status, "pending");
+        assert_eq!(row(&rows, "P1").body_text.as_deref(), Some("hi"));
+        assert!(woken(&notify).await, "a new 'pending' row wakes the embedding-drain worker");
+        assert!(media_refs(&dir).is_empty(), "text messages have no media reference");
+
+        // The oldest stored message of each chat is now its fetch anchor.
+        assert_eq!(
+            resolve_anchor(&store, PHONE_CHAT, None).await.unwrap(),
+            AnchorResolution::OldestStored(Anchor {
+                oldest_msg_id: "P1".to_owned(),
+                oldest_msg_from_me: false,
+                oldest_msg_timestamp_ms: 1_000_000,
+            }),
+        );
+        assert_eq!(
+            resolve_anchor(&store, "15551234567@s.whatsapp.net", None).await.unwrap(),
+            AnchorResolution::OldestStored(Anchor {
+                oldest_msg_id: "L1".to_owned(),
+                oldest_msg_from_me: false,
+                oldest_msg_timestamp_ms: 1_200_000,
+            }),
+        );
+        assert_eq!(resolve_anchor(&store, "status@broadcast", None).await.unwrap(), AnchorResolution::NoAnchor);
+        assert_eq!(
+            resolve_anchor(&store, "15550000000@s.whatsapp.net", None).await.unwrap(),
+            AnchorResolution::NoAnchor,
+            "an empty conversation gives no anchor, and no cursor row is written for it",
+        );
+        assert!(store.get_backfill_cursor(PHONE_CHAT).await.unwrap().is_none(), "no cursor rows");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_lid_conversation_with_a_pn_jid_is_stored_under_the_phone_jid() {
+        let (store, dir) = open_store("pn-jid");
+        let hs = chunk(vec![
+            // Unmapped in lid_pn_mapping, but the chunk names the phone JID.
+            conv_with_pn(
+                "100000000000001@lid",
+                "15551234567@s.whatsapp.net",
+                vec![
+                    msg("A1", "100000000000001@lid", false, 1_000, "from the contact"),
+                    msg("A2", "100000000000001@lid", true, 2_000, "from me"),
+                ],
+            ),
+            // Unmapped and no pnJid: stays under the @lid.
+            conv("100000000000002@lid", vec![msg("B1", "100000000000002@lid", false, 1_000, "no pn")]),
+            // An empty pnJid counts as absent.
+            conv_with_pn("100000000000003@lid", "", vec![msg("C1", "100000000000003@lid", false, 1_000, "empty pn")]),
+            // A pnJid that is not a phone JID is not used.
+            conv_with_pn("100000000000004@lid", "100000000000009@lid", vec![msg("D1", "100000000000004@lid", false, 1_000, "lid pn")]),
+        ]);
+        let notify = tokio::sync::Notify::new();
+
+        let stored = store_chunk(&store, &notify, &hs, SOURCE_BOOTSTRAP).await;
+
+        assert_eq!(stored.counts.stored, 5);
+        let rows = rows(&dir);
+        assert_eq!(row(&rows, "A1").chat_jid, "15551234567@s.whatsapp.net");
+        assert_eq!(row(&rows, "A2").chat_jid, "15551234567@s.whatsapp.net");
+        assert_eq!(
+            row(&rows, "A1").sender_jid,
+            "15551234567@s.whatsapp.net",
+            "a DM message's sender is resolved like its chat",
+        );
+        assert_eq!(row(&rows, "B1").chat_jid, "100000000000002@lid");
+        assert_eq!(row(&rows, "C1").chat_jid, "100000000000003@lid");
+        assert_eq!(row(&rows, "D1").chat_jid, "100000000000004@lid");
+        // The phone JID now has an anchor to fetch from.
+        assert!(matches!(
+            resolve_anchor(&store, "15551234567@s.whatsapp.net", None).await.unwrap(),
+            AnchorResolution::OldestStored(_)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_pn_jid_does_not_change_a_phone_or_group_conversation() {
+        let (store, dir) = open_store("pn-jid-passthrough");
+        let hs = chunk(vec![
+            conv_with_pn(PHONE_CHAT, "15559990000@s.whatsapp.net", vec![msg("P1", PHONE_CHAT, false, 1_000, "hi")]),
+            conv_with_pn(GROUP_CHAT, "15559990000@s.whatsapp.net", vec![msg("G1", GROUP_CHAT, false, 1_000, "hi")]),
+        ]);
+        let notify = tokio::sync::Notify::new();
+
+        store_chunk(&store, &notify, &hs, SOURCE_BOOTSTRAP).await;
+
+        let rows = rows(&dir);
+        assert_eq!(row(&rows, "P1").chat_jid, PHONE_CHAT);
+        assert_eq!(row(&rows, "G1").chat_jid, GROUP_CHAT);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Simulates a paired device the way `Store::is_paired` reads it: a `device` row with `pn`.
+    fn set_device_pn(dir: &Path, pn: &str) {
+        rusqlite::Connection::open(dir.join("wa.db"))
+            .unwrap()
+            .execute(
+                "INSERT INTO device (id, pn) VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET pn = excluded.pn",
+                [pn],
+            )
+            .unwrap();
+    }
+
+    const OWN_JID: &str = "15550001111@s.whatsapp.net";
+
+    #[tokio::test]
+    async fn test_own_history_messages_without_a_participant_store_the_own_phone_jid_as_sender() {
+        let (store, dir) = open_store("own-sender");
+        // `Jid::to_string()` writes the device part of the paired number.
+        set_device_pn(&dir, "15550001111:12@s.whatsapp.net");
+        let mut own_with_participant = msg("OGP", GROUP_CHAT, true, 1_300, "own, participant named");
+        own_with_participant.key.participant = Some("100000000000009@lid".to_owned());
+        let mut received_in_group = msg("GR", GROUP_CHAT, false, 1_400, "received in group");
+        received_in_group.key.participant = Some("15559998888@s.whatsapp.net".to_owned());
+        let hs = chunk(vec![
+            conv(
+                GROUP_CHAT,
+                vec![
+                    msg("OG", GROUP_CHAT, true, 1_000, "own in group"),
+                    own_with_participant,
+                    received_in_group,
+                    msg("GRNP", GROUP_CHAT, false, 1_500, "received, no participant"),
+                ],
+            ),
+            conv(
+                PHONE_CHAT,
+                vec![msg("OD", PHONE_CHAT, true, 1_100, "own in dm"), msg("DR", PHONE_CHAT, false, 1_200, "received in dm")],
+            ),
+            conv_with_pn(
+                "100000000000001@lid",
+                "15551234567@s.whatsapp.net",
+                vec![
+                    msg("OL", "100000000000001@lid", true, 1_600, "own in lid dm"),
+                    msg("LR", "100000000000001@lid", false, 1_700, "received in lid dm"),
+                ],
+            ),
+        ]);
+        let notify = tokio::sync::Notify::new();
+
+        let stored = store_chunk(&store, &notify, &hs, SOURCE_BOOTSTRAP).await;
+
+        assert_eq!(stored.counts, PersistCounts { stored: 8, ..Default::default() });
+        let rows = rows(&dir);
+        assert_eq!(row(&rows, "OG").sender_jid, OWN_JID, "an own group message names the account, not the group");
+        assert_eq!(row(&rows, "OD").sender_jid, OWN_JID, "an own 1:1 message names the account, not the peer");
+        assert_eq!(
+            row(&rows, "OL").sender_jid,
+            OWN_JID,
+            "an own message in a LID chat names the account, not the peer",
+        );
+        assert_eq!(row(&rows, "OL").chat_jid, "15551234567@s.whatsapp.net", "the chat key is unchanged");
+        for id in ["OG", "OD", "OL", "OGP"] {
+            assert!(row(&rows, id).from_me, "{id}: from_me is kept");
+        }
+        // Unchanged: a participant on the key still names the sender.
+        assert_eq!(row(&rows, "OGP").sender_jid, "100000000000009@lid");
+        assert_eq!(row(&rows, "GR").sender_jid, "15559998888@s.whatsapp.net");
+        // Unchanged: received messages without a participant use the key's remote JID.
+        assert_eq!(row(&rows, "GRNP").sender_jid, GROUP_CHAT);
+        assert_eq!(row(&rows, "DR").sender_jid, PHONE_CHAT);
+        assert_eq!(row(&rows, "LR").sender_jid, "15551234567@s.whatsapp.net");
+        for id in ["GR", "GRNP", "DR", "LR"] {
+            assert!(!row(&rows, id).from_me, "{id}: from_me is kept");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_own_history_messages_keep_the_remote_jid_fallback_without_an_own_number() {
+        let (store, dir) = open_store("own-sender-unpaired");
+        let notify = tokio::sync::Notify::new();
+        let own_messages = |suffix: &str| {
+            chunk(vec![
+                conv(GROUP_CHAT, vec![msg(&format!("OG{suffix}"), GROUP_CHAT, true, 1_000, "own in group")]),
+                conv(PHONE_CHAT, vec![msg(&format!("OD{suffix}"), PHONE_CHAT, true, 1_100, "own in dm")]),
+            ])
+        };
+
+        // No device row at all.
+        store_chunk(&store, &notify, &own_messages("1"), SOURCE_BOOTSTRAP).await;
+        // A device row with an empty pn (unpaired).
+        set_device_pn(&dir, "");
+        store_chunk(&store, &notify, &own_messages("2"), SOURCE_BOOTSTRAP).await;
+
+        let rows = rows(&dir);
+        assert_eq!(rows.len(), 4);
+        for suffix in ["1", "2"] {
+            assert_eq!(row(&rows, &format!("OG{suffix}")).sender_jid, GROUP_CHAT, "the old fallback stays");
+            assert_eq!(row(&rows, &format!("OD{suffix}")).sender_jid, PHONE_CHAT, "the old fallback stays");
+            assert!(row(&rows, &format!("OG{suffix}")).from_me);
+            assert!(row(&rows, &format!("OD{suffix}")).from_me);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_media_messages_are_stored_with_a_label_and_a_media_ref_and_no_download() {
+        let (store, dir) = open_store("media");
+        let hs = chunk(vec![conv(
+            PHONE_CHAT,
+            vec![
+                web("IMG1", PHONE_CHAT, false, 1_000, image_message(12_345, Some("look at this"))),
+                web("DOC1", PHONE_CHAT, true, 2_000, document_message(2_048, "report.pdf")),
+                msg("TXT1", PHONE_CHAT, false, 3_000, "plain text"),
+            ],
+        )]);
+        let notify = tokio::sync::Notify::new();
+
+        let stored = store_chunk(&store, &notify, &hs, SOURCE_BOOTSTRAP).await;
+
+        assert_eq!(stored.counts, PersistCounts { stored: 3, media_refs: 2, ..Default::default() });
+        let rows = rows(&dir);
+
+        // The label is the one a download would have produced: size from file_length.
+        let downloaded = InboundContent::Image {
+            data: Arc::from(vec![0u8; 12_345]),
+            mime: "image/png".to_owned(),
+            caption: Some("look at this".to_owned()),
+            width: Some(640),
+            height: Some(480),
+        };
+        assert_eq!(downloaded.display_text(), "[image 12.1KB] look at this");
+        assert_eq!(row(&rows, "IMG1").body_text.as_deref(), Some(downloaded.display_text().as_str()));
+        assert_eq!(row(&rows, "IMG1").content_kind, "image");
+        assert_eq!(row(&rows, "IMG1").embed_status, "pending", "a caption stays embeddable");
+
+        assert_eq!(row(&rows, "DOC1").body_text.as_deref(), Some("[doc: report.pdf 2.0KB]"));
+        assert_eq!(row(&rows, "DOC1").content_kind, "document");
+        assert_eq!(row(&rows, "DOC1").embed_status, "skipped", "a document without a caption is not embeddable");
+        assert!(row(&rows, "DOC1").from_me);
+
+        let refs = media_refs(&dir);
+        assert_eq!(refs.len(), 2, "no media_refs row for the text message");
+        assert_eq!(refs[0].0, "DOC1");
+        assert_eq!(
+            refs[0].1,
+            crate::storage::MediaRefRow {
+                media_key: Some(vec![6, 6]),
+                direct_path: Some("/v/t62/doc".to_owned()),
+                file_enc_sha256: Some(vec![4]),
+                mimetype: Some("application/pdf".to_owned()),
+                file_length: Some(2_048),
+                width: None,
+                height: None,
+                file_name: Some("report.pdf".to_owned()),
+                file_sha256: None,
+                remote_jid: Some(PHONE_CHAT.to_owned()),
+                participant: None,
+                view_once: Some(false),
+                media_key_timestamp: Some(1_700_000_002),
+            },
+        );
+        assert_eq!(refs[1].0, "IMG1");
+        assert_eq!(
+            refs[1].1,
+            crate::storage::MediaRefRow {
+                media_key: Some(vec![1, 2, 3, 4]),
+                direct_path: Some("/v/t62/abc?ccb=11".to_owned()),
+                file_enc_sha256: Some(vec![9, 8, 7]),
+                mimetype: Some("image/png".to_owned()),
+                file_length: Some(12_345),
+                width: Some(640),
+                height: Some(480),
+                file_name: None,
+                file_sha256: Some(vec![5, 5]),
+                remote_jid: Some(PHONE_CHAT.to_owned()),
+                participant: None,
+                view_once: Some(false),
+                media_key_timestamp: Some(1_700_000_001),
+            },
+        );
+        assert!(refs.iter().all(|r| r.2.is_none()), "no bytes were hydrated");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_media_larger_than_the_download_limit_is_stored_without_downloading_anything() {
+        let (store, dir) = open_store("media-large");
+        let size = MAX_MEDIA_BYTES + 1;
+        let hs = chunk(vec![conv(PHONE_CHAT, vec![web("BIG1", PHONE_CHAT, false, 1_000, image_message(size, None))])]);
+        let notify = tokio::sync::Notify::new();
+
+        let stored = store_chunk(&store, &notify, &hs, SOURCE_BOOTSTRAP).await;
+
+        assert_eq!(stored.counts, PersistCounts { stored: 1, media_refs: 1, ..Default::default() });
+        assert_eq!(rows(&dir)[0].body_text.as_deref(), Some("[image 50.0MB]"));
+        assert_eq!(media_refs(&dir)[0].1.file_length, Some(size as i64));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_media_without_a_file_length_still_gets_a_label_and_a_reference() {
+        let (store, dir) = open_store("media-no-length");
+        let mut image = image_message(0, None);
+        image.image_message.as_mut().unwrap().file_length = None;
+        let hs = chunk(vec![conv(PHONE_CHAT, vec![web("IMG1", PHONE_CHAT, false, 1_000, image)])]);
+        let notify = tokio::sync::Notify::new();
+
+        let stored = store_chunk(&store, &notify, &hs, SOURCE_BOOTSTRAP).await;
+
+        assert_eq!(stored.counts, PersistCounts { stored: 1, media_refs: 1, ..Default::default() });
+        assert_eq!(rows(&dir)[0].body_text.as_deref(), Some("[image 0B]"));
+        assert_eq!(media_refs(&dir)[0].1.file_length, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_a_duplicate_media_message_does_not_create_a_second_media_ref() {
+        let (store, dir) = open_store("media-dup");
+        let hs = chunk(vec![conv(
+            PHONE_CHAT,
+            vec![web("IMG1", PHONE_CHAT, false, 1_000, image_message(500, Some("c")))],
+        )]);
+        let notify = tokio::sync::Notify::new();
+
+        let first = store_chunk(&store, &notify, &hs, SOURCE_BOOTSTRAP).await;
+        let second = store_chunk(&store, &notify, &hs, SOURCE_BOOTSTRAP).await;
+        let late = store_chunk(&store, &notify, &hs, SOURCE_BACKFILL).await;
+
+        assert_eq!(first.counts, PersistCounts { stored: 1, media_refs: 1, ..Default::default() });
+        assert_eq!(second.counts, PersistCounts { duplicates: 1, ..Default::default() });
+        assert_eq!(late.counts, PersistCounts { duplicates: 1, ..Default::default() });
+        assert_eq!(rows(&dir).len(), 1);
+        assert_eq!(media_refs(&dir).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_a_media_message_that_arrived_live_keeps_its_row_and_gets_no_media_ref() {
+        let (store, dir) = open_store("media-live-dup");
+        store
+            .insert_inbound(PHONE_CHAT, "15557654321", "IMG1", "image", Some("[image 1.0KB]"), 1_000, false, "skipped")
+            .await
+            .unwrap();
+        let hs = chunk(vec![conv(PHONE_CHAT, vec![web("IMG1", PHONE_CHAT, false, 1_000, image_message(500, None))])]);
+        let notify = tokio::sync::Notify::new();
+
+        let stored = store_chunk(&store, &notify, &hs, SOURCE_BOOTSTRAP).await;
+
+        assert_eq!(stored.counts, PersistCounts { duplicates: 1, ..Default::default() });
+        assert_eq!(row(&rows(&dir), "IMG1").source, "live");
+        assert!(media_refs(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ----- phase 2a: the v9 columns written by history ingest -----
+
+    fn future_proof(inner: wa::Message) -> Option<Box<wa::message::FutureProofMessage>> {
+        Some(Box::new(wa::message::FutureProofMessage { message: Some(Box::new(inner)) }))
+    }
+
+    fn video_message(view_once: Option<bool>) -> wa::message::VideoMessage {
+        wa::message::VideoMessage {
+            mimetype: Some("video/mp4".to_owned()),
+            file_length: Some(900),
+            media_key: Some(vec![7]),
+            direct_path: Some("/v/t62/video".to_owned()),
+            file_enc_sha256: Some(vec![8]),
+            view_once,
+            ..Default::default()
+        }
+    }
+
+    fn audio_message(view_once: Option<bool>) -> wa::Message {
+        wa::Message {
+            audio_message: Some(Box::new(wa::message::AudioMessage {
+                mimetype: Some("audio/ogg".to_owned()),
+                file_length: Some(300),
+                media_key: Some(vec![3]),
+                direct_path: Some("/v/t62/audio".to_owned()),
+                file_enc_sha256: Some(vec![2]),
+                view_once,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn image_with_flag(view_once: Option<bool>) -> wa::Message {
+        let mut m = image_message(100, None);
+        m.image_message.as_mut().unwrap().view_once = view_once;
+        m
+    }
+
+    /// `view_once` comes from the extractor's own recursion: each wrapper arm (also below an
+    /// ephemeral wrapper) and the leaf flag of an image, a video, a video note and audio; plain
+    /// media is `Some(false)`.
+    #[tokio::test]
+    async fn test_view_once_is_set_inside_the_extractors_recursion() {
+        let (store, dir) = open_store("view-once");
+        let cases: Vec<(&str, wa::Message, bool)> = vec![
+            ("PLAIN_IMG", image_message(100, None), false),
+            ("PLAIN_DOC", document_message(100, "a.pdf"), false),
+            ("PLAIN_AUD", audio_message(None), false),
+            ("PLAIN_VID", wa::Message { video_message: Some(Box::new(video_message(None))), ..Default::default() }, false),
+            ("EPH_IMG", wa::Message { ephemeral_message: future_proof(image_message(100, None)), ..Default::default() }, false),
+            ("VO_V1", wa::Message { view_once_message: future_proof(image_message(100, None)), ..Default::default() }, true),
+            ("VO_V2", wa::Message { view_once_message_v2: future_proof(image_message(100, None)), ..Default::default() }, true),
+            ("VO_EXT", wa::Message { view_once_message_v2_extension: future_proof(image_message(100, None)), ..Default::default() }, true),
+            (
+                "EPH_VO",
+                wa::Message {
+                    ephemeral_message: future_proof(wa::Message { view_once_message_v2: future_proof(image_message(100, None)), ..Default::default() }),
+                    ..Default::default()
+                },
+                true,
+            ),
+            ("VO_VID", wa::Message { view_once_message: future_proof(wa::Message { video_message: Some(Box::new(video_message(None))), ..Default::default() }), ..Default::default() }, true),
+            ("VO_AUD", wa::Message { view_once_message_v2: future_proof(audio_message(None)), ..Default::default() }, true),
+            ("FLAG_IMG", image_with_flag(Some(true)), true),
+            ("FALSE_IMG", image_with_flag(Some(false)), false),
+            ("FLAG_VID", wa::Message { video_message: Some(Box::new(video_message(Some(true)))), ..Default::default() }, true),
+            ("FLAG_PTV", wa::Message { ptv_message: Some(Box::new(video_message(Some(true)))), ..Default::default() }, true),
+            ("FLAG_AUD", audio_message(Some(true)), true),
+            ("EPH_FLAG", wa::Message { ephemeral_message: future_proof(image_with_flag(Some(true))), ..Default::default() }, true),
+        ];
+        let messages: Vec<_> = cases.iter().enumerate().map(|(i, (id, m, _))| web(id, PHONE_CHAT, false, 1_000 + i as u64, m.clone())).collect();
+        let hs = chunk(vec![conv(PHONE_CHAT, messages)]);
+        let notify = tokio::sync::Notify::new();
+
+        let stored = store_chunk(&store, &notify, &hs, SOURCE_BOOTSTRAP).await;
+
+        assert_eq!(stored.counts, PersistCounts { stored: cases.len(), media_refs: cases.len(), ..Default::default() });
+        let refs = media_refs(&dir);
+        for (id, _, expected) in &cases {
+            let found = refs.iter().find(|r| r.0 == *id).unwrap_or_else(|| panic!("no reference for {id}"));
+            assert_eq!(found.1.view_once, Some(*expected), "{id}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The key's `remote_jid` and `participant` are stored as the phone sent them, even when the
+    /// chat resolves to a phone JID; a document without a name keeps `file_name` NULL (not the
+    /// `"file"` display fallback), a named one keeps the raw name.
+    #[tokio::test]
+    async fn test_history_media_refs_keep_the_raw_key_jids_and_the_raw_file_name() {
+        let (store, dir) = open_store("raw-key");
+        let mut in_group = web("GIMG", GROUP_CHAT, false, 1_000, image_message(10, None));
+        in_group.key.participant = Some("100000000000009@lid".to_owned());
+        let mut nameless = document_message(10, "x");
+        nameless.document_message.as_mut().unwrap().file_name = None;
+        let hs = chunk(vec![
+            conv_with_pn(
+                "100000000000001@lid",
+                "15551234567@s.whatsapp.net",
+                vec![web("LIMG", "100000000000001@lid", false, 1_100, image_message(10, None))],
+            ),
+            conv(GROUP_CHAT, vec![in_group]),
+            conv(
+                PHONE_CHAT,
+                vec![
+                    web("DNAMED", PHONE_CHAT, false, 1_200, document_message(10, "Quarterly Report.pdf")),
+                    web("DNONE", PHONE_CHAT, false, 1_300, nameless),
+                ],
+            ),
+        ]);
+        let notify = tokio::sync::Notify::new();
+
+        let stored = store_chunk(&store, &notify, &hs, SOURCE_BOOTSTRAP).await;
+
+        assert_eq!(stored.counts, PersistCounts { stored: 4, media_refs: 4, ..Default::default() });
+        assert_eq!(row(&rows(&dir), "LIMG").chat_jid, "15551234567@s.whatsapp.net", "the chat resolves to the phone JID");
+        let refs = media_refs(&dir);
+        let get = |id: &str| refs.iter().find(|r| r.0 == id).map(|r| &r.1).unwrap();
+        assert_eq!(get("LIMG").remote_jid.as_deref(), Some("100000000000001@lid"), "the raw LID, not the resolved chat");
+        assert_eq!(get("LIMG").participant, None);
+        assert_eq!(get("GIMG").remote_jid.as_deref(), Some(GROUP_CHAT));
+        assert_eq!(get("GIMG").participant.as_deref(), Some("100000000000009@lid"));
+        assert_eq!(get("DNAMED").file_name.as_deref(), Some("Quarterly Report.pdf"), "raw, unsanitised");
+        assert_eq!(get("DNONE").file_name, None, "no name: NULL, not the display fallback");
+        assert_eq!(row(&rows(&dir), "DNONE").body_text.as_deref().map(|b| b.starts_with("[doc: file ")), Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A re-fetched message fills the NULL columns of a v8 reference (`media_refs_filled`),
+    /// creates a missing reference for a non-live row (`media_refs_created`), and a message with
+    /// a colliding id in another chat changes nothing (`duplicate_mismatch`).
+    #[tokio::test]
+    async fn test_duplicate_history_media_fills_creates_and_counts_mismatches() {
+        let (store, dir) = open_store("dup-rule");
+        // A v8-shaped reference: the six v9 columns are NULL.
+        let v8_ref = crate::storage::MediaRefRow {
+            media_key: Some(vec![1, 2, 3, 4]),
+            direct_path: Some("/v/t62/abc?ccb=11".to_owned()),
+            file_enc_sha256: Some(vec![9, 8, 7]),
+            mimetype: Some("image/png".to_owned()),
+            file_length: Some(500),
+            width: Some(640),
+            height: Some(480),
+            ..Default::default()
+        };
+        store.insert_message(PHONE_CHAT, "15557654321@s.whatsapp.net", "FILL", "image", Some("[image 500B]"), 1_000, false, "bootstrap", "skipped").await.unwrap();
+        store.insert_media_ref("FILL", &v8_ref).await.unwrap();
+        store.insert_message(PHONE_CHAT, "15557654321@s.whatsapp.net", "NOREF", "image", Some("[image 500B]"), 1_100, false, "bootstrap", "skipped").await.unwrap();
+        store.insert_message(PHONE_CHAT, "15557654321@s.whatsapp.net", "OTHERCHAT", "image", Some("[image 500B]"), 1_200, false, "bootstrap", "skipped").await.unwrap();
+        store.insert_media_ref("OTHERCHAT", &v8_ref).await.unwrap();
+        let hs = chunk(vec![conv(
+            PHONE_CHAT,
+            vec![
+                web("FILL", PHONE_CHAT, false, 1_000, image_message(500, None)),
+                web("NOREF", PHONE_CHAT, false, 1_100, image_message(500, None)),
+            ],
+        ), conv(
+            GROUP_CHAT,
+            vec![web("OTHERCHAT", GROUP_CHAT, false, 1_200, image_message(500, None))],
+        )]);
+        let notify = tokio::sync::Notify::new();
+
+        let first = store_chunk(&store, &notify, &hs, SOURCE_BACKFILL).await;
+        let second = store_chunk(&store, &notify, &hs, SOURCE_BACKFILL).await;
+
+        assert_eq!(
+            first.counts,
+            PersistCounts { duplicates: 3, media_refs_filled: 1, media_refs_created: 1, duplicate_mismatch: 1, ..Default::default() },
+        );
+        assert_eq!(
+            second.counts,
+            PersistCounts { duplicates: 3, duplicate_mismatch: 1, ..Default::default() },
+            "the same data again changes nothing (Unchanged); a mismatch counts every time",
+        );
+        let refs = media_refs(&dir);
+        let get = |id: &str| refs.iter().find(|r| r.0 == id).map(|r| &r.1).unwrap();
+        assert_eq!(get("FILL").file_sha256, Some(vec![5, 5]));
+        assert_eq!(get("FILL").remote_jid.as_deref(), Some(PHONE_CHAT));
+        assert_eq!(get("FILL").view_once, Some(false));
+        assert_eq!(get("FILL").media_key_timestamp, None, "the stored encryption tuple is complete, so it is left alone");
+        assert_eq!(get("NOREF").remote_jid.as_deref(), Some(PHONE_CHAT));
+        assert_eq!(get("NOREF").media_key_timestamp, Some(1_700_000_001), "a created reference carries the timestamp");
+        assert_eq!(get("OTHERCHAT"), &v8_ref, "a mismatching duplicate fills nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_messages_without_key_timestamp_or_content_are_not_stored() {
+        let (store, dir) = open_store("unstorable");
+        let no_key = wa::WebMessageInfo { key: wa::MessageKey::default(), ..msg("x", PHONE_CHAT, false, 1_000, "a") };
+        let no_ts = wa::WebMessageInfo { message_timestamp: None, ..msg("NOTS", PHONE_CHAT, false, 1_000, "b") };
+        let non_text = web("OTHER", PHONE_CHAT, false, 1_000, wa::Message::default());
+        let hs = chunk(vec![conv(
+            PHONE_CHAT,
+            vec![no_key, no_ts, non_text, msg("OK1", PHONE_CHAT, false, 1_000, "kept")],
+        )]);
+        let notify = tokio::sync::Notify::new();
+
+        let stored = store_chunk(&store, &notify, &hs, SOURCE_BOOTSTRAP).await;
+
+        // The key-less and time-less messages are dropped before storing; the one the extractor
+        // does not handle is counted as unstorable.
+        assert_eq!(stored.counts, PersistCounts { stored: 1, unstorable: 1, ..Default::default() });
+        let rows = rows(&dir);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].message_id, "OK1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_a_message_is_never_stored_twice() {
+        let (store, dir) = open_store("duplicates");
+        // Already stored live, before the package arrived.
+        store
+            .insert_inbound(PHONE_CHAT, "15557654321", "P1", "text", Some("hi"), 1_000, false, "pending")
+            .await
+            .unwrap();
+        let hs = chunk(vec![conv(
+            PHONE_CHAT,
+            vec![msg("P1", PHONE_CHAT, false, 1_000, "hi"), msg("P2", PHONE_CHAT, false, 2_000, "again")],
+        )]);
+        let notify = tokio::sync::Notify::new();
+
+        let first = store_chunk(&store, &notify, &hs, SOURCE_BOOTSTRAP).await;
+        assert_eq!(first.counts, PersistCounts { stored: 1, duplicates: 1, ..Default::default() });
+
+        // The same chunk again, and the same messages as a late fetch answer.
+        let second = store_chunk(&store, &notify, &hs, SOURCE_BOOTSTRAP).await;
+        assert_eq!(second.counts, PersistCounts { duplicates: 2, ..Default::default() });
+        let late = store_chunk(&store, &notify, &hs, SOURCE_BACKFILL).await;
+        assert_eq!(late.counts, PersistCounts { duplicates: 2, ..Default::default() });
+
+        let rows = rows(&dir);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(row(&rows, "P1").source, "live", "the first writer's row is kept");
+        assert_eq!(row(&rows, "P2").source, "bootstrap");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_unmatched_chunk_source_follows_the_type_and_the_flag() {
+        use wa::message::HistorySyncType as T;
+        let on_demand = T::OnDemand as i32;
+        // A late on-demand answer is stored whatever the flag says.
+        assert_eq!(unmatched_history_source(on_demand, true), Some("backfill"));
+        assert_eq!(unmatched_history_source(on_demand, false), Some("backfill"));
+        // The package sent at pairing is stored only with the flag on.
+        for t in [T::InitialBootstrap, T::Recent, T::Full, T::NonBlockingData, T::PushName, T::InitialStatusV3] {
+            assert_eq!(unmatched_history_source(t as i32, true), Some("bootstrap"), "{t:?}");
+            assert_eq!(unmatched_history_source(t as i32, false), None, "{t:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_late_on_demand_chunk_is_stored_as_backfill_with_the_flag_off() {
+        let (store, dir) = open_store("late");
+        let hs = chunk(vec![conv(
+            PHONE_CHAT,
+            vec![
+                msg("P1", PHONE_CHAT, false, 1_000, "late answer"),
+                web("IMG1", PHONE_CHAT, false, 900, image_message(100, None)),
+            ],
+        )]);
+        let notify = tokio::sync::Notify::new();
+
+        let source = unmatched_history_source(wa::message::HistorySyncType::OnDemand as i32, false)
+            .expect("a late on-demand answer is stored with the flag off");
+        let stored = store_chunk(&store, &notify, &hs, source).await;
+
+        assert_eq!(stored.counts.stored, 2);
+        let rows = rows(&dir);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.source == "backfill"), "{rows:?}");
+        assert_eq!(media_refs(&dir).len(), 1, "a fetched media message gets its reference too");
+        assert!(
+            matches!(resolve_anchor(&store, PHONE_CHAT, None).await.unwrap(), AnchorResolution::OldestStored(_)),
+            "the next fetch continues from the stored message",
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_backfill_sink_stores_media_without_a_client_and_counts_like_before() {
+        use crate::backfill::BatchSink;
+        let (store, dir) = open_store("sink");
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let sink = LiveBatchSink::new(store.clone(), notify.clone());
+        let batch = crate::backfill::HistoryBatch {
+            messages: vec![
+                msg("P1", PHONE_CHAT, false, 1_000, "hi"),
+                web("IMG1", PHONE_CHAT, false, 2_000, image_message(10, Some("pic"))),
+                web("OTHER", PHONE_CHAT, false, 3_000, wa::Message::default()),
+            ],
+            more_remain: true,
+            progress: None,
+        };
+
+        let first = sink.persist_batch(PHONE_CHAT, &batch).await.unwrap();
+        let second = sink.persist_batch(PHONE_CHAT, &batch).await.unwrap();
+
+        assert_eq!(first, 2, "the unhandled message is not counted");
+        assert_eq!(second, 2, "the count includes duplicates, as before");
+        let rows = rows(&dir);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.source == "backfill"));
+        assert_eq!(row(&rows, "IMG1").body_text.as_deref(), Some("[image 10B] pic"));
+        assert_eq!(media_refs(&dir).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_pairing_chunk_stores_nothing_with_the_flag_off() {
+        let (store, dir) = open_store("flag-off");
+        let hs = chunk(vec![conv(PHONE_CHAT, vec![msg("P1", PHONE_CHAT, false, 1_000, "hi")])]);
+        let notify = tokio::sync::Notify::new();
+
+        // What `spawn_store_unmatched_history` does: no source, no storing.
+        let source = unmatched_history_source(wa::message::HistorySyncType::InitialBootstrap as i32, false);
+        if let Some(source) = source {
+            store_chunk(&store, &notify, &hs, source).await;
+        }
+
+        assert_eq!(source, None);
+        assert!(rows(&dir).is_empty());
+        assert_eq!(resolve_anchor(&store, PHONE_CHAT, None).await.unwrap(), AnchorResolution::NoAnchor);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_rows_that_cannot_be_embedded_do_not_wake_the_drain_worker() {
+        let (store, dir) = open_store("embed-skipped");
+        let hs = chunk(vec![conv(PHONE_CHAT, vec![msg("P1", PHONE_CHAT, false, 1_000, "")])]);
+        let notify = tokio::sync::Notify::new();
+
+        let stored = store_chunk(&store, &notify, &hs, SOURCE_BOOTSTRAP).await;
+
+        assert_eq!(stored.counts.stored, 1);
+        assert_eq!(rows(&dir)[0].embed_status, "skipped", "empty text is not natural language (ADR 0016)");
+        assert!(!woken(&notify).await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_a_database_error_is_counted_not_raised() {
+        let (store, dir) = open_store("db-error");
+        let hs = chunk(vec![conv(
+            PHONE_CHAT,
+            vec![msg("P1", PHONE_CHAT, false, 1_000, "a"), msg("P2", PHONE_CHAT, false, 2_000, "b")],
+        )]);
+        {
+            // Break the store from the side: the table the rows go into is gone.
+            let conn = rusqlite::Connection::open(dir.join("wa.db")).unwrap();
+            conn.execute_batch("DROP TABLE messages").unwrap();
+        }
+        let notify = tokio::sync::Notify::new();
+
+        let stored = store_chunk(&store, &notify, &hs, SOURCE_BOOTSTRAP).await;
+
+        assert_eq!(stored.counts, PersistCounts { failed: 2, ..Default::default() });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_a_media_ref_error_fails_the_message_too_one_transaction() {
+        let (store, dir) = open_store("ref-error");
+        let hs = chunk(vec![conv(PHONE_CHAT, vec![web("IMG1", PHONE_CHAT, false, 1_000, image_message(5, None))])]);
+        {
+            let conn = rusqlite::Connection::open(dir.join("wa.db")).unwrap();
+            conn.execute_batch("DROP TABLE media_refs").unwrap();
+        }
+        let notify = tokio::sync::Notify::new();
+
+        let stored = store_chunk(&store, &notify, &hs, SOURCE_BOOTSTRAP).await;
+
+        assert_eq!(stored.counts, PersistCounts { failed: 1, ..Default::default() });
+        assert!(rows(&dir).is_empty(), "the message is rolled back with its reference");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_a_duplicate_whose_stored_row_cannot_be_read_is_counted_as_failed() {
+        let (store, dir) = open_store("dup-no-row");
+        let hs = chunk(vec![conv(PHONE_CHAT, vec![web("IMG1", PHONE_CHAT, false, 1_000, image_message(5, None))])]);
+        {
+            // The insert is ignored without a stored row; the duplicate read finds nothing.
+            let conn = rusqlite::Connection::open(dir.join("wa.db")).unwrap();
+            conn.execute_batch("CREATE TRIGGER skip BEFORE INSERT ON messages BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+        }
+        let notify = tokio::sync::Notify::new();
+
+        let stored = store_chunk(&store, &notify, &hs, SOURCE_BOOTSTRAP).await;
+
+        assert_eq!(stored.counts, PersistCounts { failed: 1, ..Default::default() });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_display_text_with_media_len_replaces_only_the_size() {
+        let image = |data: Vec<u8>| InboundContent::Image {
+            data: Arc::from(data),
+            mime: "image/png".to_owned(),
+            caption: Some("c".to_owned()),
+            width: None,
+            height: None,
+        };
+        assert_eq!(image(vec![0; 3]).display_text(), "[image 3B] c");
+        assert_eq!(image(vec![0; 3]).display_text_with_media_len(None), "[image 3B] c");
+        assert_eq!(image(Vec::new()).display_text_with_media_len(Some(2_048)), "[image 2.0KB] c");
+        // Not a media variant: the override changes nothing.
+        let text = InboundContent::Text { body: "hi".to_owned(), link_preview: None };
+        assert_eq!(text.display_text_with_media_len(Some(99)), "hi");
+        // Every media kind reads the same override.
+        let audio = InboundContent::Audio { data: Arc::from(Vec::new()), mime: "audio/ogg".to_owned(), seconds: Some(3), is_voice: true };
+        assert_eq!(audio.display_text_with_media_len(Some(1_536)), "[voice 3s 1.5KB]");
+        let sticker = InboundContent::Sticker { data: Arc::from(Vec::new()), mime: "image/webp".to_owned(), is_animated: false, sticker_emoji: None };
+        assert_eq!(sticker.display_text_with_media_len(Some(1_048_576)), "[sticker 1.0MB]");
+    }
+
+    #[test]
+    fn test_history_sync_type_names() {
+        assert_eq!(history_sync_type_name(0), "INITIAL_BOOTSTRAP");
+        assert_eq!(history_sync_type_name(3), "RECENT");
+        assert_eq!(history_sync_type_name(6), "ON_DEMAND");
+        assert_eq!(history_sync_type_name(999), "UNKNOWN");
+    }
+
+    #[test]
+    fn test_store_pairing_history_defaults_to_true() {
+        assert!(BridgeConfig::default().store_pairing_history);
+    }
+}
+
+#[cfg(test)]
+mod media_location_tests {
+    use super::*;
+
+    #[test]
+    fn direct_path_is_safe_accepts_real_whatsapp_paths() {
+        assert!(direct_path_is_safe(
+            "/v/t62.7117-24/12345_67890?ccb=11-4&oh=01_Q5Aa&oe=6700ABCD&_nc_sid=5e03e0&mms3=true"
+        ));
+        assert!(direct_path_is_safe("/v/t62/abc?ccb=11"));
+        assert!(direct_path_is_safe("/o1/v/t24/f2/m232/AQM"));
+        assert!(direct_path_is_safe("/a"));
+    }
+
+    #[test]
+    fn direct_path_is_safe_rejects_authority_and_host_tricks() {
+        // Empty, or not a path at all.
+        assert!(!direct_path_is_safe(""));
+        assert!(!direct_path_is_safe("v/t62/abc"));
+        assert!(!direct_path_is_safe("https://other.example/x"));
+        // `https://{host}@other.example/x`: the CDN host becomes userinfo.
+        assert!(!direct_path_is_safe("@other.example/x"));
+        // A second leading slash.
+        assert!(!direct_path_is_safe("//other.example/x"));
+        assert!(!direct_path_is_safe("//"));
+        // The three banned characters anywhere in the path.
+        assert!(!direct_path_is_safe("/x@other.example"));
+        assert!(!direct_path_is_safe("/x\\other.example"));
+        assert!(!direct_path_is_safe("/x#fragment"));
+    }
+
+    #[test]
+    fn direct_path_is_safe_rejects_whitespace_control_and_non_ascii() {
+        assert!(!direct_path_is_safe("/x y"));
+        assert!(!direct_path_is_safe("/x\ty"));
+        assert!(!direct_path_is_safe("/x\r\ny"));
+        assert!(!direct_path_is_safe("/x\0"));
+        assert!(!direct_path_is_safe("/caf\u{e9}"));
+        assert!(!direct_path_is_safe("/\u{5e9}"));
+    }
+
+    fn image(direct_path: Option<&str>, static_url: Option<&str>) -> wa::message::ImageMessage {
+        wa::message::ImageMessage {
+            direct_path: direct_path.map(str::to_owned),
+            static_url: static_url.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn unsafe_media_location_allows_a_safe_direct_path() {
+        assert_eq!(unsafe_media_location(&image(Some("/v/t62/abc?ccb=11"), None)), None);
+        let doc = wa::message::DocumentMessage { direct_path: Some("/v/t62/doc".to_owned()), ..Default::default() };
+        assert_eq!(unsafe_media_location(&doc), None);
+    }
+
+    #[test]
+    fn unsafe_media_location_refuses_a_missing_or_malformed_direct_path() {
+        assert!(unsafe_media_location(&image(None, None)).is_some());
+        assert!(unsafe_media_location(&image(Some(""), None)).is_some());
+        assert!(unsafe_media_location(&image(Some("//other.example/x"), None)).is_some());
+        assert!(unsafe_media_location(&image(Some("@other.example/x"), None)).is_some());
+        let audio = wa::message::AudioMessage { direct_path: Some("/x#y".to_owned()), ..Default::default() };
+        assert!(unsafe_media_location(&audio).is_some());
+    }
+
+    #[test]
+    fn unsafe_media_location_refuses_a_sender_supplied_url_even_with_a_safe_path() {
+        // wa-rs requests a `static_url` as-is and ignores the direct path then.
+        let image = image(Some("/v/t62/abc"), Some("http://169.254.169.254/latest/meta-data"));
+        assert!(unsafe_media_location(&image).is_some());
+        let video = wa::message::VideoMessage {
+            direct_path: Some("/v/t62/vid".to_owned()),
+            static_url: Some("https://other.example/x".to_owned()),
+            ..Default::default()
+        };
+        assert!(unsafe_media_location(&video).is_some());
+    }
+
+    #[test]
+    fn media_skip_maps_to_the_dedup_outcome() {
+        // A refused location can never succeed on a redelivery: dedup it, like an over-size file.
+        assert!(matches!(ExtractResult::from(MediaSkip::Refused), ExtractResult::Unhandled));
+        assert!(matches!(ExtractResult::from(MediaSkip::TooLarge), ExtractResult::Unhandled));
+        // A failed download may succeed later: not deduped.
+        assert!(matches!(ExtractResult::from(MediaSkip::DownloadFailed), ExtractResult::TransientFailure));
+    }
+
+    #[test]
+    fn unsafe_media_location_reason_never_quotes_the_sender_value() {
+        let hostile = "//other.example/secret-path";
+        let with_url = unsafe_media_location(&image(Some(hostile), Some("https://other.example/url"))).unwrap();
+        let without_url = unsafe_media_location(&image(Some(hostile), None)).unwrap();
+        for reason in [with_url, without_url] {
+            assert!(!reason.contains("other.example") && !reason.contains("secret-path"), "{reason}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod live_chat_jid_tests {
+    use super::*;
+    use wacore::store::traits::LidPnMappingEntry;
+
+    const OWN_PN: &str = "15550001111@s.whatsapp.net";
+    const OWN_LID: &str = "100000000000009@lid";
+    const PEER_LID: &str = "100000000000001@lid";
+    const PEER_PN: &str = "15551234567@s.whatsapp.net";
+    const UNMAPPED_PEER_LID: &str = "100000000000002@lid";
+    const GROUP: &str = "120363000000000001@g.us";
+
+    fn jid(s: &str) -> Jid {
+        Jid::from_str(s).unwrap()
+    }
+
+    /// A store whose LID mapping knows `PEER_LID` (not `UNMAPPED_PEER_LID`).
+    async fn open_store(name: &str) -> (Store, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("test_live_chat_jid_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::new(&dir.join("wa.db")).expect("test DB");
+        store
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: "100000000000001".to_owned(),
+                phone_number: "15551234567".to_owned(),
+                created_at: 1,
+                updated_at: 1,
+                learning_source: "test".to_owned(),
+            })
+            .await
+            .unwrap();
+        (store, dir)
+    }
+
+    /// A message the account sent: `is_from_me`, the account's identities known.
+    async fn own(chat_raw: &str, sender_alt: Option<&Jid>, store: &Store) -> String {
+        resolve_live_chat_jid(chat_raw, sender_alt, true, Some(&jid(OWN_LID)), Some(&jid(OWN_PN)), store).await
+    }
+
+    /// A message someone else sent.
+    async fn received(chat_raw: &str, sender_alt: Option<&Jid>, store: &Store) -> String {
+        resolve_live_chat_jid(chat_raw, sender_alt, false, Some(&jid(OWN_LID)), Some(&jid(OWN_PN)), store).await
+    }
+
+    #[tokio::test]
+    async fn test_received_message_in_a_lid_dm_keeps_the_peers_phone_alt() {
+        let (store, dir) = open_store("received").await;
+        let peer_alt = jid(PEER_PN);
+
+        // The alt names the peer: it wins, even before the mapping is stored.
+        assert_eq!(received(UNMAPPED_PEER_LID, Some(&peer_alt), &store).await, PEER_PN);
+        assert_eq!(received(PEER_LID, Some(&peer_alt), &store).await, PEER_PN);
+        // No alt: the mapping decides, else the raw LID stays.
+        assert_eq!(received(PEER_LID, None, &store).await, PEER_PN);
+        assert_eq!(received(UNMAPPED_PEER_LID, None, &store).await, UNMAPPED_PEER_LID);
+        // A LID alt is not a phone JID: the mapping decides.
+        assert_eq!(received(PEER_LID, Some(&jid(OWN_LID)), &store).await, PEER_PN);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_received_message_is_resolved_exactly_like_resolve_chat_jid() {
+        let (store, dir) = open_store("received-same").await;
+        let peer_alt = jid(PEER_PN);
+
+        for chat in [PEER_LID, UNMAPPED_PEER_LID, OWN_LID, PEER_PN, GROUP] {
+            for alt in [None, Some(&peer_alt)] {
+                assert_eq!(
+                    received(chat, alt, &store).await,
+                    resolve_chat_jid(chat, alt, &store).await,
+                    "chat {chat}, alt {alt:?}",
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_own_message_in_a_lid_dm_uses_the_mapping_not_the_own_alt() {
+        let (store, dir) = open_store("own-lid-dm").await;
+        // wa-rs sets the sender's alt to the account's own phone JID when `from` is a LID.
+        let own_alt = jid(OWN_PN);
+
+        assert_eq!(own(PEER_LID, Some(&own_alt), &store).await, PEER_PN, "mapping known: the peer's phone JID");
+        assert_eq!(
+            own(UNMAPPED_PEER_LID, Some(&own_alt), &store).await,
+            UNMAPPED_PEER_LID,
+            "mapping unknown: the raw LID, never the own number",
+        );
+        // A device-qualified chat LID still finds the mapping.
+        assert_eq!(own("100000000000001:3@lid", Some(&own_alt), &store).await, PEER_PN);
+        // Same result without an alt.
+        assert_eq!(own(PEER_LID, None, &store).await, PEER_PN);
+        assert_eq!(own(UNMAPPED_PEER_LID, None, &store).await, UNMAPPED_PEER_LID);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_own_message_in_a_lid_dm_never_becomes_the_own_number() {
+        let (store, dir) = open_store("own-never").await;
+        let own_alt = jid(OWN_PN);
+
+        for chat in [PEER_LID, UNMAPPED_PEER_LID] {
+            assert_ne!(own(chat, Some(&own_alt), &store).await, OWN_PN, "chat {chat}");
+        }
+        // The account's identities unknown (not expected for an own message): same rule.
+        let unknown_own = resolve_live_chat_jid(UNMAPPED_PEER_LID, Some(&own_alt), true, None, None, &store).await;
+        assert_eq!(unknown_own, UNMAPPED_PEER_LID);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_own_message_in_a_phone_dm_is_unchanged() {
+        let (store, dir) = open_store("own-phone-dm").await;
+        let own_lid_alt = jid(OWN_LID);
+
+        // `from` is the own phone JID, so wa-rs sets the alt to the own LID.
+        assert_eq!(own(PEER_PN, Some(&own_lid_alt), &store).await, PEER_PN);
+        assert_eq!(own(PEER_PN, None, &store).await, PEER_PN);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_own_message_in_the_self_chat_is_the_own_phone_jid() {
+        let (store, dir) = open_store("own-self-chat").await;
+        let own_alt = jid(OWN_PN);
+
+        assert_eq!(own(OWN_LID, Some(&own_alt), &store).await, OWN_PN);
+        assert_eq!(own(OWN_LID, None, &store).await, OWN_PN, "no alt needed");
+        assert_eq!(own("100000000000009:75@lid", Some(&own_alt), &store).await, OWN_PN, "a device part is ignored");
+        // The self-chat addressed by the own phone JID is already the own phone JID.
+        assert_eq!(own(OWN_PN, None, &store).await, OWN_PN);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_self_chat_is_the_own_phone_jid_even_when_the_mapping_is_unknown() {
+        let (store, dir) = open_store("own-self-chat-unmapped").await;
+
+        // The own LID has no `lid_pn_mapping` row here: the account's own identities decide.
+        assert_eq!(own(OWN_LID, Some(&jid(OWN_PN)), &store).await, OWN_PN);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_group_messages_are_unchanged() {
+        let (store, dir) = open_store("group").await;
+        let alt = jid(PEER_PN);
+
+        for alt in [None, Some(&alt)] {
+            assert_eq!(received(GROUP, alt, &store).await, GROUP);
+            assert_eq!(own(GROUP, alt, &store).await, GROUP);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests — revoke rows past the allowlist, the revoke key-shape (media phase 2b)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod revoke_tombstone_tests {
+    use super::*;
+    use crate::storage::TOMBSTONE_ID_PREFIX;
+    use std::path::Path;
+
+    const GROUP: &str = "120363000000000001@g.us";
+    const PEER_PHONE: &str = "15551234567";
+    const PEER_JID: &str = "15551234567@s.whatsapp.net";
+
+    fn open_store(name: &str) -> (Store, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("test_revoke_tombstone_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::new(&dir.join("wa.db")).expect("test DB");
+        (store, dir)
+    }
+
+    fn key(id: &str, from_me: Option<bool>, participant: Option<&str>) -> wa::MessageKey {
+        wa::MessageKey {
+            id: Some(id.to_owned()),
+            from_me,
+            participant: participant.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    fn protocol(kind: i32, key: Option<wa::MessageKey>) -> wa::Message {
+        wa::Message {
+            protocol_message: Some(Box::new(wa::message::ProtocolMessage {
+                r#type: Some(kind),
+                key,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    /// What a sender revoke of `target` looks like, as wa-rs writes it (type REVOKE, the key from
+    /// the revoker's view).
+    fn revoke(target: &str) -> wa::Message {
+        protocol(0, Some(key(target, Some(true), None)))
+    }
+
+    fn future_proof(inner: wa::Message) -> Option<Box<wa::message::FutureProofMessage>> {
+        Some(Box::new(wa::message::FutureProofMessage { message: Some(Box::new(inner)) }))
+    }
+
+    fn ephemeral(inner: wa::Message) -> wa::Message {
+        wa::Message { ephemeral_message: future_proof(inner), ..Default::default() }
+    }
+
+    fn text(body: &str) -> wa::Message {
+        wa::Message { conversation: Some(body.to_owned()), ..Default::default() }
+    }
+
+    fn image() -> wa::Message {
+        wa::Message {
+            image_message: Some(Box::new(wa::message::ImageMessage {
+                mimetype: Some("image/jpeg".to_owned()),
+                media_key: Some(vec![1, 2, 3]),
+                direct_path: Some("/v/t62/abc?ccb=11".to_owned()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn allowed(numbers: &[&str]) -> Vec<String> {
+        numbers.iter().map(|n| (*n).to_owned()).collect()
+    }
+
+    /// `msg` wrapped `levels` times in ephemeral wrappers.
+    fn nested(levels: usize, msg: wa::Message) -> wa::Message {
+        (0..levels).fold(msg, |inner, _| ephemeral(inner))
+    }
+
+    /// What the extractor makes of `msg` in stored-history mode (no download): its revoke target.
+    async fn extracted_revoke(store: &Store, msg: &wa::Message) -> Option<String> {
+        let mut media = MediaMode::reference();
+        match extract_content_inner(msg, &mut media, 0, store, Some(PEER_JID)).await {
+            ExtractResult::Content(InboundContent::Revoke { target_id }) => Some(target_id),
+            _ => None,
+        }
+    }
+
+    // --- The allowlist decision ---
+
+    #[test]
+    fn the_allowlist_drops_a_message_only_when_a_list_is_set_and_nobody_listed_sent_it() {
+        let list = allowed(&["15559999999"]);
+        // Not on the list: dropped.
+        assert!(allowlist_drops(&list, false, PEER_PHONE, PEER_JID));
+        assert!(allowlist_drops(&list, false, PEER_PHONE, GROUP), "a group chat has no phone to match");
+        // The sender is on the list, or the resolved chat's phone is.
+        assert!(!allowlist_drops(&list, false, "15559999999", GROUP));
+        assert!(!allowlist_drops(&list, false, PEER_PHONE, "15559999999@s.whatsapp.net"));
+        assert!(allowlist_drops(&list, false, PEER_PHONE, "15559999999@lid"), "only a phone JID names a number");
+        // An empty list filters nothing; the account's own messages are never dropped.
+        assert!(!allowlist_drops(&[], false, PEER_PHONE, PEER_JID));
+        assert!(!allowlist_drops(&list, true, PEER_PHONE, PEER_JID));
+    }
+
+    // --- Finding a revoke in the raw message ---
+
+    #[test]
+    fn a_sender_revoke_is_found_in_the_raw_message_through_the_wrappers() {
+        assert_eq!(sender_revoke_target(&revoke("T1")).as_deref(), Some("T1"));
+        assert_eq!(sender_revoke_target(&ephemeral(revoke("T2"))).as_deref(), Some("T2"));
+        assert_eq!(sender_revoke_target(&ephemeral(ephemeral(revoke("T3")))).as_deref(), Some("T3"));
+        // The key's flag and participant do not gate it (only their shape is logged).
+        for k in [key("T4", None, None), key("T4", Some(false), Some("15559999999@s.whatsapp.net"))] {
+            assert_eq!(sender_revoke_target(&protocol(0, Some(k))).as_deref(), Some("T4"));
+        }
+
+        // Not revokes: another protocol message type, a revoke without a key, plain content.
+        assert_eq!(sender_revoke_target(&protocol(3, Some(key("T5", Some(true), None)))), None);
+        assert_eq!(sender_revoke_target(&protocol(0, None)), None);
+        assert_eq!(sender_revoke_target(&text("[deleted T5]")), None);
+        assert_eq!(sender_revoke_target(&image()), None);
+        assert_eq!(sender_revoke_target(&ephemeral(text("hello"))), None);
+        assert_eq!(sender_revoke_target(&wa::Message::default()), None);
+    }
+
+    #[test]
+    fn the_wrappers_are_unwrapped_in_the_extractors_order_and_to_its_depth() {
+        let view_once = |inner| wa::Message { view_once_message: future_proof(inner), ..Default::default() };
+        let view_once_v2 = |inner| wa::Message { view_once_message_v2: future_proof(inner), ..Default::default() };
+        let view_once_v2_ext = |inner| wa::Message { view_once_message_v2_extension: future_proof(inner), ..Default::default() };
+
+        // `unwrap_to_inner` reaches the leaf through every wrapper kind, in any mix.
+        let leaf = text("leaf");
+        let mixed = ephemeral(view_once(view_once_v2(view_once_v2_ext(leaf.clone()))));
+        assert_eq!(unwrap_to_inner(&mixed), &leaf);
+        assert_eq!(unwrap_to_inner(&leaf), &leaf, "not wrapped: itself");
+        // A wrapper without an inner message falls through to the next kind, as before.
+        let empty_ephemeral = wa::Message {
+            ephemeral_message: Some(Box::new(wa::message::FutureProofMessage { message: None })),
+            view_once_message: future_proof(leaf.clone()),
+            ..Default::default()
+        };
+        assert_eq!(unwrap_to_inner(&empty_ephemeral), &leaf);
+
+        // A view-once-wrapped revoke is found (the extractor unwraps view-once too).
+        for wrapped in [view_once(revoke("V1")), view_once_v2(revoke("V1")), view_once_v2_ext(revoke("V1"))] {
+            assert_eq!(sender_revoke_target(&wrapped).as_deref(), Some("V1"));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_raw_check_and_the_extractor_agree_on_wrappers_and_depth_and_differ_only_where_documented() {
+        let (store, dir) = open_store("agree");
+        let view_once = |inner| wa::Message { view_once_message_v2: future_proof(inner), ..Default::default() };
+
+        // Agreement: plain, wrapped up to MAX_EXTRACT_DEPTH levels (ephemeral and view-once),
+        // not a revoke, a revoke without a key.
+        let max = MAX_EXTRACT_DEPTH as usize;
+        let mut agreeing = vec![
+            revoke("T1"),
+            view_once(revoke("T2")),
+            protocol(3, Some(key("T3", None, None))),
+            protocol(0, None),
+            text("hi"),
+            image(),
+        ];
+        agreeing.extend((1..=max).map(|levels| nested(levels, revoke("TD"))));
+        // One level deeper than the extractor goes: neither finds it.
+        agreeing.push(nested(max + 1, revoke("TOODEEP")));
+        for (n, msg) in agreeing.iter().enumerate() {
+            assert_eq!(extracted_revoke(&store, msg).await, sender_revoke_target(msg), "message {n}");
+        }
+        assert_eq!(sender_revoke_target(&nested(max, revoke("TD"))).as_deref(), Some("TD"));
+        assert_eq!(sender_revoke_target(&nested(max + 1, revoke("TOODEEP"))), None);
+
+        // The documented difference: content the extractor reads before the protocol message wins
+        // there (here an image), while the raw check still sees the revoke.
+        let mut image_and_revoke = image();
+        image_and_revoke.protocol_message = revoke("T9").protocol_message;
+        assert_eq!(sender_revoke_target(&image_and_revoke).as_deref(), Some("T9"));
+        assert_eq!(extracted_revoke(&store, &image_and_revoke).await, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- The key shape ---
+
+    #[test]
+    fn the_revoke_key_shape_is_a_static_word_and_a_flag() {
+        let participant = Some("15559998888@s.whatsapp.net");
+        // `(from_me, participant)` of the key -> what is logged. The log line carries only these two
+        // values, a `&'static str` and a `bool`, so no JID and no ID can reach it.
+        for (from_me, participant, expected) in [
+            (Some(true), None, ("true", false)),
+            (Some(false), participant, ("false", true)),
+            (None, None, ("absent", false)),
+            (None, participant, ("absent", true)),
+            (Some(true), Some(""), ("true", false)),
+        ] {
+            assert_eq!(revoke_key_shape(&key("ID", from_me, participant)), expected);
+        }
+        // The shape is read where a revoke is recognised, without changing the result.
+        assert_eq!(revoke_target(&protocol(0, Some(key("T1", Some(true), None))).protocol_message.unwrap()).as_deref(), Some("T1"));
+        assert_eq!(revoke_target(&protocol(3, Some(key("T1", Some(true), None))).protocol_message.unwrap()), None);
+    }
+
+    // --- Message IDs ---
+
+    #[test]
+    fn only_a_short_id_of_plain_characters_looks_like_a_message_id() {
+        for ok in ["3EB0A1B2C3D4E5F6A7B8", "ABC.def_GHI=jkl+mno-123", "x", &"a".repeat(128)] {
+            assert!(is_plausible_message_id(ok), "{ok:?}");
+        }
+        for bad in [
+            "",
+            &"a".repeat(129),
+            "has space",
+            "[brackets]",
+            "line\nbreak",
+            "tab\tbed",
+            "semi;colon",
+            "quo\"te",
+            "colon:colon",
+            "slash/slash",
+            "percent%",
+            "héllo",
+            "עברית",
+            "nul\0",
+        ] {
+            assert!(!is_plausible_message_id(bad), "{bad:?}");
+        }
+        // 128 bytes counts bytes, not characters: 65 two-byte characters are too long (and not plain anyway).
+        assert!(!is_plausible_message_id(&"é".repeat(65)));
+    }
+
+    // --- Storing the tombstone ---
+
+    fn row_counts_outside_messages(dir: &Path) -> Vec<(String, i64)> {
+        let conn = rusqlite::Connection::open(dir.join("wa.db")).unwrap();
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'messages%' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        tables
+            .into_iter()
+            .map(|t| {
+                let n: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM \"{t}\""), [], |r| r.get(0)).unwrap();
+                (t, n)
+            })
+            .collect()
+    }
+
+    /// A stored message row.
+    #[derive(Debug, PartialEq, Clone)]
+    struct Row {
+        chat: String,
+        sender: String,
+        id: String,
+        kind: String,
+        body: Option<String>,
+        timestamp: i64,
+        from_me: i64,
+        source: String,
+        embed_status: String,
+    }
+
+    fn message_rows(dir: &Path) -> Vec<Row> {
+        let conn = rusqlite::Connection::open(dir.join("wa.db")).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT chat_jid, sender_jid, message_id, content_kind, body_text, timestamp, from_me, source, embed_status
+                 FROM messages ORDER BY message_id",
+            )
+            .unwrap();
+        stmt.query_map([], |r| {
+            Ok(Row {
+                chat: r.get(0)?,
+                sender: r.get(1)?,
+                id: r.get(2)?,
+                kind: r.get(3)?,
+                body: r.get(4)?,
+                timestamp: r.get(5)?,
+                from_me: r.get(6)?,
+                source: r.get(7)?,
+                embed_status: r.get(8)?,
+            })
+        })
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_revoke_from_a_non_allowed_sender_is_stored_as_its_tombstone_and_nothing_else() {
+        let (store, dir) = open_store("tombstone");
+        // The sender's media message came in through stored history (which has no allowlist).
+        store
+            .insert_message(GROUP, PEER_JID, "TARGET", "image", Some("[image 1.0KB]"), 100, false, "bootstrap", "skipped")
+            .await
+            .unwrap();
+        let before = row_counts_outside_messages(&dir);
+        assert!(!store.is_revoked("TARGET").await.unwrap());
+
+        let list = allowed(&["15559999999"]);
+        assert!(allowlist_drops(&list, false, PEER_PHONE, GROUP), "the allowlist drops this message");
+        let outcome = store_revoke_tombstone(&store, &ephemeral(revoke("TARGET")), GROUP, PEER_PHONE, "REVOKEMSG", 200).await;
+        assert_eq!(outcome, Tombstone::Stored);
+
+        let rows = message_rows(&dir);
+        assert_eq!(rows.len(), 2, "the target and the tombstone");
+        let tombstone = rows.iter().find(|r| r.kind == "revoke").expect("the tombstone");
+        assert_eq!(tombstone.id, format!("{TOMBSTONE_ID_PREFIX}REVOKEMSG"), "filed under tombstone:<id>, not the stanza's own ID");
+        assert_eq!(
+            (tombstone.chat.as_str(), tombstone.sender.as_str(), tombstone.body.as_deref(), tombstone.timestamp, tombstone.from_me),
+            (GROUP, PEER_PHONE, Some("[deleted TARGET]"), 200, 0)
+        );
+        // Nothing else was written: no media reference, embedding or other table gained a row.
+        assert_eq!(row_counts_outside_messages(&dir), before);
+        // The judgement sees the tombstone (the sender revoked their own message).
+        assert!(store.is_revoked("TARGET").await.unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_tombstone_is_the_row_the_allowed_path_writes_by_structure() {
+        // Both paths go through `persist_inbound` with the same content; only the ID differs. Two
+        // stores, so that the tombstone's "identical row" check has nothing to skip.
+        let (allowed_store, allowed_dir) = open_store("same-row-allowed");
+        let (dropped_store, dropped_dir) = open_store("same-row-dropped");
+        let content = InboundContent::Revoke { target_id: "TARGET".to_owned() };
+        let key = |id| InboundKey { jid: GROUP, sender: PEER_PHONE, id, timestamp: 200, from_me: false };
+
+        assert!(persist_inbound(&allowed_store, &key("MSG1"), &content, InboundWrite::Message).await.unwrap());
+        assert!(persist_inbound(&dropped_store, &key("MSG1"), &content, InboundWrite::RevokeTombstone).await.unwrap());
+
+        let allowed_row = message_rows(&allowed_dir).remove(0);
+        let dropped_row = message_rows(&dropped_dir).remove(0);
+        assert_eq!(allowed_row.id, "MSG1");
+        assert_eq!(dropped_row.id, format!("{TOMBSTONE_ID_PREFIX}MSG1"));
+        assert_eq!(Row { id: String::new(), ..dropped_row }, Row { id: String::new(), ..allowed_row.clone() });
+        assert_eq!(
+            (allowed_row.kind.as_str(), allowed_row.body.as_deref(), allowed_row.source.as_str(), allowed_row.embed_status.as_str()),
+            ("revoke", Some("[deleted TARGET]"), "live", "skipped")
+        );
+        let _ = std::fs::remove_dir_all(&allowed_dir);
+        let _ = std::fs::remove_dir_all(&dropped_dir);
+    }
+
+    #[tokio::test]
+    async fn a_tombstone_never_takes_the_id_of_a_message_that_arrives_later() {
+        let (store, dir) = open_store("id-block");
+        // A stranger's revoke carries a stanza ID, which is also the ID a real message gets later.
+        let outcome = store_revoke_tombstone(&store, &revoke("TARGET"), GROUP, PEER_PHONE, "LATER1", 200).await;
+        assert_eq!(outcome, Tombstone::Stored);
+
+        let written = store
+            .insert_message_if_new(GROUP, "15550002222", "LATER1", "text", Some("the real message"), 300, false, "live", "pending")
+            .await
+            .unwrap();
+        assert!(written, "the real message is stored");
+        let rows = message_rows(&dir);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|r| r.id == "LATER1" && r.kind == "text" && r.body.as_deref() == Some("the real message")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn repeated_revokes_store_one_row_and_the_judgement_still_answers() {
+        let (store, dir) = open_store("repeat");
+        store.insert_message(GROUP, PEER_JID, "TARGET", "image", None, 100, false, "bootstrap", "skipped").await.unwrap();
+        // The same stanza ID again, then 50 revokes of the same target with different stanza IDs.
+        assert_eq!(store_revoke_tombstone(&store, &revoke("TARGET"), GROUP, PEER_PHONE, "S0", 200).await, Tombstone::Stored);
+        assert_eq!(store_revoke_tombstone(&store, &revoke("TARGET"), GROUP, PEER_PHONE, "S0", 200).await, Tombstone::AlreadyStored);
+        for n in 1..=50 {
+            let outcome = store_revoke_tombstone(&store, &revoke("TARGET"), GROUP, PEER_PHONE, &format!("S{n}"), 200 + n).await;
+            assert_eq!(outcome, Tombstone::AlreadyStored, "identical chat, sender and target");
+        }
+        assert_eq!(message_rows(&dir).iter().filter(|r| r.kind == "revoke").count(), 1);
+        assert!(store.is_revoked("TARGET").await.unwrap());
+
+        // Another target, another sender or another chat is another row.
+        assert_eq!(store_revoke_tombstone(&store, &revoke("OTHER"), GROUP, PEER_PHONE, "S100", 300).await, Tombstone::Stored);
+        assert_eq!(store_revoke_tombstone(&store, &revoke("TARGET"), GROUP, "15550002222", "S101", 300).await, Tombstone::Stored);
+        assert_eq!(store_revoke_tombstone(&store, &revoke("TARGET"), PEER_JID, PEER_PHONE, "S102", 300).await, Tombstone::Stored);
+        assert_eq!(message_rows(&dir).iter().filter(|r| r.kind == "revoke").count(), 4);
+
+        // A revoke row an allowed sender's message left counts as the identical row too.
+        store
+            .insert_inbound(GROUP, PEER_PHONE, "REAL-REVOKE", "revoke", Some("[deleted THIRD]"), 400, false, "skipped")
+            .await
+            .unwrap();
+        assert_eq!(store_revoke_tombstone(&store, &revoke("THIRD"), GROUP, PEER_PHONE, "S103", 401).await, Tombstone::AlreadyStored);
+        assert!(!store.is_revoked("THIRD").await.unwrap(), "no stored target: nothing to judge");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_id_that_is_not_a_message_id_stores_nothing() {
+        let (store, dir) = open_store("bad-ids");
+        let before = row_counts_outside_messages(&dir);
+        let long = "a".repeat(129);
+        let boundary = "b".repeat(128);
+        // (the revoke's target ID, the message's own ID)
+        let bad = [
+            (long.as_str(), "S1"),
+            ("has space", "S1"),
+            ("[brackets]", "S1"),
+            ("two\nlines", "S1"),
+            ("", "S1"),
+            ("TARGET", ""),
+            ("TARGET", long.as_str()),
+            ("TARGET", "bad id"),
+            ("TARGET", "tombstone:S1"),
+            ("TARGET", "line\nbreak"),
+        ];
+        for (target, id) in bad {
+            let outcome = store_revoke_tombstone(&store, &revoke(target), GROUP, PEER_PHONE, id, 200).await;
+            assert_eq!(outcome, Tombstone::ImplausibleId, "target {target:?}, id {id:?}");
+        }
+        assert!(message_rows(&dir).is_empty(), "nothing is stored");
+        assert_eq!(row_counts_outside_messages(&dir), before);
+
+        // A revoke with no key id at all has an empty target.
+        let no_id = wa::Message {
+            protocol_message: Some(Box::new(wa::message::ProtocolMessage {
+                r#type: Some(0),
+                key: Some(wa::MessageKey { id: None, ..Default::default() }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert_eq!(store_revoke_tombstone(&store, &no_id, GROUP, PEER_PHONE, "S2", 200).await, Tombstone::ImplausibleId);
+
+        // The longest accepted ID is stored, with its full label.
+        assert_eq!(store_revoke_tombstone(&store, &revoke(&boundary), GROUP, PEER_PHONE, &boundary, 200).await, Tombstone::Stored);
+        let rows = message_rows(&dir);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].body.as_deref(), Some(format!("[deleted {boundary}]").as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn any_other_message_from_a_non_allowed_sender_stays_dropped() {
+        let (store, dir) = open_store("stays-dropped");
+        let before = row_counts_outside_messages(&dir);
+        let others = [
+            text("hello"),
+            text("[deleted TARGET]"),
+            image(),
+            ephemeral(text("hi")),
+            protocol(3, Some(key("TARGET", Some(true), None))),
+            protocol(0, None),
+            wa::Message::default(),
+        ];
+        for (n, msg) in others.iter().enumerate() {
+            let outcome = store_revoke_tombstone(&store, msg, GROUP, PEER_PHONE, &format!("MSG{n}"), 200).await;
+            assert_eq!(outcome, Tombstone::NotARevoke, "message {n} is not a revoke");
+        }
+        assert!(message_rows(&dir).is_empty(), "nothing is stored");
+        assert_eq!(row_counts_outside_messages(&dir), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_allowed_path_row_is_unchanged_and_keeps_its_own_id() {
+        let (store, dir) = open_store("allowed-path");
+        let content = InboundContent::Text { body: "hello".to_owned(), link_preview: None };
+        let key = InboundKey { jid: PEER_JID, sender: PEER_PHONE, id: "ALLOWED1", timestamp: 300, from_me: true };
+
+        assert!(persist_inbound(&store, &key, &content, InboundWrite::Message).await.unwrap());
+        assert!(!persist_inbound(&store, &key, &content, InboundWrite::Message).await.unwrap(), "a repeated ID is ignored");
+        let rows = message_rows(&dir);
+        assert_eq!(
+            rows,
+            vec![Row {
+                chat: PEER_JID.to_owned(),
+                sender: PEER_PHONE.to_owned(),
+                id: "ALLOWED1".to_owned(),
+                kind: "text".to_owned(),
+                body: Some("hello".to_owned()),
+                timestamp: 300,
+                from_me: 1,
+                source: "live".to_owned(),
+                embed_status: "pending".to_owned(),
+            }]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

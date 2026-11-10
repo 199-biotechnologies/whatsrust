@@ -1,10 +1,13 @@
 [package]
 name = "whatsrust"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Pure Rust WhatsApp bridge — lean, single-binary, no Baileys"
 license = "MIT"
 repository = "https://github.com/199-biotechnologies/whatsrust"
+# Two [[bin]] targets exist (whatsrust + the feature-gated fake-embedder), so a
+# bare `cargo run` / `make run` can't pick one without this. Pin the daemon.
+default-run = "whatsrust"
 
 [lib]
 name = "whatsrust"
@@ -14,9 +17,27 @@ path = "src/lib.rs"
 name = "whatsrust"
 path = "src/main.rs"
 
+# Minimal fake embedder sidecar for tests (ADR 0025 seam 3, M2.1.8). Test/dev
+# only — gated behind the `fake-embedder` feature (not in `default`) so a plain
+# `cargo build` / `cargo build --release` of the primary `whatsrust` binary
+# never produces this extra artifact. Run `cargo test --features fake-embedder`
+# to include the real-subprocess round-trip tests that spawn it.
+[[bin]]
+name = "fake-embedder"
+path = "src/bin/fake-embedder.rs"
+required-features = ["fake-embedder"]
+
+[features]
+fake-embedder = []
+# Dev-only live probe for the on-demand media download (design 2026-10-29 §13 phase 1):
+# adds the `media-probe` REPL command, which downloads a stored message's media, asks the
+# owner's phone to re-upload it, and downloads it again. Never in a release build.
+media-probe = []
+
 [dependencies]
 aes-gcm = "0.10"
 anyhow = "1"
+dotenvy = "0.15"
 base64 = "0.22"
 async-trait = "0.1"
 chrono = "0.4"
@@ -33,21 +54,27 @@ rusqlite = { version = "0.37", features = ["bundled", "backup"] }
 sha2 = "0.10"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time", "io-util", "io-std", "fs"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time", "io-util", "io-std", "fs", "process"] }
 tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# whatsapp-rust — 199-biotechnologies fork, rev-pinned
+# whatsapp-rust — oxidezap upstream main HEAD (rev 9e8c70e2, fixes #731 DM-send bug + post-v0.6.0 improvements)
 # We skip the default sqlite-storage feature to avoid Diesel/libsqlite3-sys conflicts.
 # Our own rusqlite backend (src/storage.rs) replaces it.
-# For local dev, .cargo/config.toml patches these to ../whatsapp-rust path deps.
-whatsapp-rust = { git = "https://github.com/199-biotechnologies/whatsapp-rust", rev = "9fb13a7bb1f91c3e32eccc517db2566068f15f33", default-features = false, features = ["tokio-runtime", "tokio-transport", "ureq-client", "moka-cache", "simd", "signal", "tokio-native"] }
-wacore = { git = "https://github.com/199-biotechnologies/whatsapp-rust", rev = "9fb13a7bb1f91c3e32eccc517db2566068f15f33" }
-wacore-binary = { git = "https://github.com/199-biotechnologies/whatsapp-rust", rev = "9fb13a7bb1f91c3e32eccc517db2566068f15f33" }
-waproto = { git = "https://github.com/199-biotechnologies/whatsapp-rust", rev = "9fb13a7bb1f91c3e32eccc517db2566068f15f33" }
-whatsapp-rust-tokio-transport = { git = "https://github.com/199-biotechnologies/whatsapp-rust", rev = "9fb13a7bb1f91c3e32eccc517db2566068f15f33" }
-whatsapp-rust-ureq-http-client = { git = "https://github.com/199-biotechnologies/whatsapp-rust", rev = "9fb13a7bb1f91c3e32eccc517db2566068f15f33" }
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "9e8c70e2fcadc8f52246c8336243504fea89edf6", default-features = false, features = ["tokio-runtime", "tokio-transport", "ureq-client", "simd", "signal", "tokio-native"] }
+wacore = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "9e8c70e2fcadc8f52246c8336243504fea89edf6" }
+wacore-binary = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "9e8c70e2fcadc8f52246c8336243504fea89edf6" }
+waproto = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "9e8c70e2fcadc8f52246c8336243504fea89edf6" }
+whatsapp-rust-tokio-transport = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "9e8c70e2fcadc8f52246c8336243504fea89edf6" }
+whatsapp-rust-ureq-http-client = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "9e8c70e2fcadc8f52246c8336243504fea89edf6" }
+
+# Cargo unifies features across [dependencies]/[dev-dependencies] when building test
+# targets, so this adds "test-util" (needed for `#[tokio::test(start_paused = true)]`,
+# ADR 0042) to the SAME tokio crate used above, without affecting release builds (dev-
+# dependency features are compiled in for tests/benches/examples only).
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 
 [profile.release]
 opt-level = "z"

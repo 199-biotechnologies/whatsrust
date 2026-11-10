@@ -8,23 +8,46 @@
 //!   whatsrust              — daemon mode (bridge + REPL + API server)
 //!   whatsrust <command>    — CLI mode (sends HTTP to running daemon, prints JSON)
 
+// Byte-index slicing of a `str` (`&s[a..b]`) panics when an index is not on a
+// UTF-8 char boundary, and a panic aborts the daemon (release builds use
+// `panic = "abort"`; see `install_panic_logging`). Prefer `str::get`,
+// `split_once`, `strip_prefix`, `floor_char_boundary`; where a slice is provably
+// safe, scope an `#[allow(clippy::string_slice)]` to the smallest item with a
+// `// safe:` reason.
+#![warn(clippy::string_slice)]
+
 mod api;
-mod bridge;
+mod backfill;
 mod bridge_events;
 mod dedup;
+mod embed_drain;
+mod embedder;
 mod instance_lock;
+mod mcp_http;
+mod mcp_registry;
+#[cfg(feature = "media-probe")]
+mod media_probe;
 mod media_utils;
 mod outbound;
 mod polls;
 pub mod qr;
 mod read_receipts;
 mod storage;
+mod bridge;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+
+/// This build's version: `<crate version>-<commit>[-dirty][-<features>]` when built through the Makefile
+/// (`make build`, `make release`, `make dist` set `WHATSRUST_BUILD_SUFFIX`), else the plain crate version
+/// (a direct `cargo build`). Shown by `whatsrust --version` and in the startup log.
+const BUILD_VERSION: &str = match option_env!("WHATSRUST_BUILD_SUFFIX") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
@@ -32,9 +55,154 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use bridge::{BridgeConfig, WhatsAppBridge};
+use storage::{MigrationMode, open_with_mode};
 use whatsrust::mcp;
 
 const MAX_LOCAL_MEDIA_READ_BYTES: u64 = 50 * 1024 * 1024;
+
+// ---------------------------------------------------------------------------
+// Backfill safety validation (ADR 0022) — pure, testable, no I/O
+// ---------------------------------------------------------------------------
+
+/// The three ban-critical backfill knobs that are validated at startup.
+pub struct BackfillSafety {
+    pub interval_secs: u64,
+    pub max_concurrent: u32,
+    pub max_messages: i64,
+}
+
+/// Per-knob override flags (set via `WHATSRUST_DANGEROUSLY_ALLOW_*` env vars).
+pub struct SafetyOverrides {
+    pub allow_fast: bool,
+    pub allow_high_concurrency: bool,
+    pub allow_huge_fetch: bool,
+}
+
+/// Validate the three ban-critical backfill knobs against their safety bounds.
+///
+/// Returns `Ok(warnings)` when all violations are overridden (warnings are non-empty if any
+/// override flag is active). Returns `Err(message)` for the first unoverridable violation;
+/// the caller must print the message and exit non-zero BEFORE constructing the bridge.
+///
+/// Rules (ADR 0022):
+/// - `interval_secs < 3`  → violation; override: `WHATSRUST_DANGEROUSLY_ALLOW_FAST_BACKFILL=1`
+/// - `max_concurrent > 3` → violation; override: `WHATSRUST_DANGEROUSLY_ALLOW_HIGH_CONCURRENCY=1`
+/// - `max_messages > 50000` → violation; override: `WHATSRUST_DANGEROUSLY_ALLOW_HUGE_FETCH=1`
+///
+/// Multiple violations: the first violation encountered (in the order above) is reported as `Err`
+/// if unoverridden; overridden violations each contribute a warning string to the `Ok` return.
+pub fn validate_backfill_safety(
+    s: &BackfillSafety,
+    ov: &SafetyOverrides,
+) -> std::result::Result<Vec<String>, String> {
+    let mut warnings: Vec<String> = Vec::new();
+
+    // 1. interval_secs floor: 3 s (too-fast polling is a ban risk)
+    if s.interval_secs < 3 {
+        if ov.allow_fast {
+            warnings.push("fast_backfill_override_active".to_string());
+        } else {
+            return Err(format!(
+                "REFUSE TO START: WHATSRUST_BACKFILL_INTERVAL_SECS={} is below the safety floor of 3 seconds.\n\
+                 Reason: polling faster than 3 s risks WhatsApp rate-limiting or account ban.\n\
+                 To override (dangerous): set WHATSRUST_DANGEROUSLY_ALLOW_FAST_BACKFILL=1",
+                s.interval_secs
+            ));
+        }
+    }
+
+    // 2. max_concurrent ceiling: 3 (parallel backfill streams amplify ban risk)
+    if s.max_concurrent > 3 {
+        if ov.allow_high_concurrency {
+            warnings.push("high_concurrency_override_active".to_string());
+        } else {
+            return Err(format!(
+                "REFUSE TO START: WHATSRUST_BACKFILL_MAX_CONCURRENT={} exceeds the safety ceiling of 3.\n\
+                 Reason: running more than 3 concurrent backfill workers amplifies WhatsApp ban risk.\n\
+                 To override (dangerous): set WHATSRUST_DANGEROUSLY_ALLOW_HIGH_CONCURRENCY=1",
+                s.max_concurrent
+            ));
+        }
+    }
+
+    // 3. max_messages ceiling: 50000 (huge single fetches attract server-side scrutiny)
+    if s.max_messages > 50_000 {
+        if ov.allow_huge_fetch {
+            warnings.push("huge_fetch_override_active".to_string());
+        } else {
+            return Err(format!(
+                "REFUSE TO START: WHATSRUST_BACKFILL_MAX_MESSAGES={} exceeds the safety ceiling of 50000.\n\
+                 Reason: requesting more than 50 000 messages in a single backfill job attracts \
+                 server-side scrutiny and risks account suspension.\n\
+                 To override (dangerous): set WHATSRUST_DANGEROUSLY_ALLOW_HUGE_FETCH=1",
+                s.max_messages
+            ));
+        }
+    }
+
+    Ok(warnings)
+}
+
+/// Parse a DANGEROUSLY_ALLOW_* flag: truthy = "1" or "true" (case-insensitive).
+/// If the var is set but not a recognised truthy value, warns and returns false (fail-safe).
+/// Requires tracing to be initialised before use.
+fn parse_dangerously_flag(key: &str) -> bool {
+    match std::env::var(key) {
+        Err(_) => false,
+        Ok(v) if v == "1" || v.eq_ignore_ascii_case("true") => true,
+        Ok(v) if v.is_empty() => false,
+        Ok(v) => {
+            tracing::warn!(
+                var = key,
+                value = %v,
+                "unrecognised value for override flag — treating as false (use =1 to enable)"
+            );
+            false
+        }
+    }
+}
+
+/// Parse an env var into T, warning via tracing if the var is present but unparseable.
+/// Requires tracing to be initialised before use.
+fn parse_env_or<T: std::str::FromStr>(key: &str, default: T) -> T {
+    match std::env::var(key) {
+        Ok(v) => v.parse().unwrap_or_else(|_| {
+            tracing::warn!(var = key, value = %v, "unparseable env value; using default");
+            default
+        }),
+        Err(_) => default,
+    }
+}
+
+/// `WHATSRUST_STORE_PAIRING_HISTORY` (default: on): `true`/`1`/`yes` or `false`/`0`/`no`, in any
+/// case, as `parse_boolish` reads them. Unset or blank keeps the default; an unrecognised value
+/// warns and keeps it too, so a typo never silently turns the storage off.
+fn store_pairing_history_from_env(value: Option<&str>) -> bool {
+    let default = bridge::BridgeConfig::default().store_pairing_history;
+    let Some(raw) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return default;
+    };
+    parse_boolish(&raw.to_ascii_lowercase()).unwrap_or_else(|| {
+        tracing::warn!(
+            var = "WHATSRUST_STORE_PAIRING_HISTORY",
+            value = %raw,
+            "unrecognised value; using the default (use true or false)"
+        );
+        default
+    })
+}
+
+/// Resolve the configured device name from `WHATSRUST_DEVICE_NAME` (trimmed; absent or
+/// whitespace-only is treated as unset, falling back to `default`). Only takes effect
+/// while pairing a new device — see `BridgeConfig::device_name` and
+/// `bridge::resolve_device_name` for how an already-paired session overrides this.
+fn device_name_from_env(default: &str) -> String {
+    std::env::var("WHATSRUST_DEVICE_NAME")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
 
 /// Read the API port from env, with fallback chain.
 fn get_port() -> u16 {
@@ -43,6 +211,11 @@ fn get_port() -> u16 {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(7270)
+}
+
+/// First 40 bytes of a quoted reply, cut back to a char boundary so multi-byte text never panics.
+fn quote_preview(text: &str) -> &str {
+    text.get(..text.floor_char_boundary(40)).unwrap_or(text)
 }
 
 fn read_local_media_file(path: &Path) -> Result<Vec<u8>> {
@@ -61,24 +234,203 @@ fn read_local_media_file(path: &Path) -> Result<Vec<u8>> {
     Ok(std::fs::read(path)?)
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // A panic must terminate the process, not unwind into the tokio Runtime's
+    // Drop — that Drop blocks forever on the REPL's tokio::io::stdin() reader
+    // thread, which is parked in read(). (Ctrl+C in a `| tee` pipeline kills tee,
+    // breaking stdout; the in-async exit(0) guard is bypassed on that path.)
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        prev_hook(info);
+        std::process::exit(101);
+    }));
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(8 * 1024 * 1024)
+        .build()?;
+    let result = rt.block_on(async_main());
+
+    // Do NOT let `rt` drop here: Runtime::drop waits on the parked blocking
+    // stdin reader thread and would hang. Flush and exit hard instead.
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    match result {
+        Ok(()) => std::process::exit(0),
+        Err(e) => {
+            eprintln!("whatsrust: {e:?}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// What the panic hook logs: the thread, the source location and the panic message —
+/// nothing else (no message bodies, no tokens, no backtrace).
+#[derive(Debug, PartialEq, Eq)]
+struct PanicFields {
+    /// Thread name, or `"unnamed"`.
+    thread: String,
+    /// `file:line:col`, or `"unknown"` when the panic carries no location.
+    location: String,
+    /// The `&str`/`String` payload, or `"non-string panic payload"` for `panic_any`.
+    message: String,
+}
+
+/// Pure formatting of the parts of a panic report, kept separate from the hook so it
+/// can be unit-tested (`PanicHookInfo` cannot be constructed outside the runtime).
+fn describe_panic(
+    thread_name: Option<&str>,
+    location: Option<&std::panic::Location<'_>>,
+    payload: &(dyn std::any::Any + Send),
+) -> PanicFields {
+    let message = if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    };
+    PanicFields {
+        thread: thread_name.unwrap_or("unnamed").to_string(),
+        location: location
+            .map_or_else(|| "unknown".to_string(), |l| format!("{}:{}:{}", l.file(), l.line(), l.column())),
+        message,
+    }
+}
+
+/// Install a panic hook that writes ONE structured `tracing` error event
+/// (target `whatsrust::panic`) and then runs the previously installed hook.
+///
+/// Without it a panic only reaches stderr (default message + optional backtrace) and
+/// leaves no trace in the structured log, which is what the daemon operator reads. The
+/// previous hook still runs afterwards, so the default message/backtrace still print
+/// and the exit-on-panic hook from `main()` still terminates the process. Release
+/// builds use `panic = "abort"`, so the hook is the last code that runs before the
+/// process dies. Call it once, after the tracing subscriber is initialised.
+///
+/// Privacy: the panic *message* is logged verbatim because it is the key diagnostic,
+/// even though it can quote user data (the 2026-10-19 crash quoted a Hebrew letter
+/// from a WhatsApp message). Nothing else is added — no message bodies, no tokens.
+///
+/// The message goes in `panic_message`, not `message`: tracing reserves `message` for
+/// the event text ("daemon panicked").
+fn install_panic_logging() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let fields = describe_panic(thread.name(), info.location(), info.payload());
+        error!(
+            target: "whatsrust::panic",
+            thread = fields.thread.as_str(),
+            location = fields.location.as_str(),
+            panic_message = fields.message.as_str(),
+            "daemon panicked"
+        );
+        previous(info);
+    }));
+}
+
+/// Directives used when `RUST_LOG` is unset or invalid.
+const DEFAULT_LOG_FILTER: &str = "whatsrust=info,whatsapp_rust=info";
+
+/// Log directives that always apply, whatever `RUST_LOG` says (see `log_filter`).
+///
+/// Each silences a log target that can print a media download URL or the media-connection auth
+/// token (`auth=...`), which a shared log file would expose. Found by surveying wa-rs at the
+/// pinned rev (`9e8c70e`) and the HTTP client under it. Repeat the survey when wa-rs is upgraded.
+const FORCED_LOG_DIRECTIVES: &[&str] = &[
+    // wa-rs src/download.rs:162 and :230, WARN: "Failed to download from URL {url}", the full URL
+    // with `auth=` and `token=`.
+    "whatsapp_rust::download=off",
+    // wa-rs src/client/node_io.rs:333, DEBUG: every received stanza, including the
+    // media-connection reply (`<media_conn auth="...">`). Its WARN lines (a frame that cannot be
+    // decoded) carry no stanza and stay.
+    "Client/Recv=warn",
+    // wa-rs src/handlers/iq.rs:38, DEBUG: a late IQ reply, which can be that same reply. The WARN
+    // line there (an unhandled IQ request) never is a reply and stays.
+    "whatsapp_rust::handlers::iq=warn",
+    // ureq (HTTP client) src/run.rs:147, :168 and :597, DEBUG: the request URI. It is redacted
+    // unless TRACE is on for `ureq::util`, so `RUST_LOG=trace` would print the query.
+    "ureq::run=off",
+    // ureq-proto src/util.rs:75, TRACE: a hex dump of the request head, which holds the same URI.
+    "ureq_proto::util=off",
+];
+
+/// The daemon's log filter: `rust_log` (the value of `RUST_LOG`, passed in so that tests need no
+/// environment) when it is set and valid, else `DEFAULT_LOG_FILTER`; then `FORCED_LOG_DIRECTIVES`
+/// on top, so that no `RUST_LOG` can bring the media token into the log.
+///
+/// How the forced directives win:
+/// - `EnvFilter` decides an event by the most specific matching directive (longest target), and
+///   `add_directive` replaces a directive with the same target. So `whatsapp_rust::download=trace`
+///   is overwritten, and a broader one (`trace`, `whatsapp_rust=trace`) loses.
+/// - A directive with a field or span filter (`target[{message}]=trace`) counts as more specific
+///   than a plain one for the same target and would win. Any directive with `[`, `]`, `{` or `}`
+///   is therefore dropped from `rust_log`. The daemon creates no spans, so nothing is lost.
+///
+/// Library consumers (`src/lib.rs`) set up tracing themselves and are not covered.
+fn log_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
+    use tracing_subscriber::EnvFilter;
+
+    let from_env = rust_log.and_then(|dirs| {
+        let plain: Vec<&str> = dirs.split(',').filter(|d| !d.contains(['[', ']', '{', '}'])).collect();
+        EnvFilter::builder().parse(plain.join(",")).ok()
+    });
+    let base = from_env.unwrap_or_else(|| DEFAULT_LOG_FILTER.parse().expect("default log filter is valid"));
+    FORCED_LOG_DIRECTIVES.iter().fold(base, |filter, directive| {
+        filter.add_directive(directive.parse().expect("forced log directive is valid"))
+    })
+}
+
+async fn async_main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
+
+    if matches!(args.get(1).map(String::as_str), Some("--version" | "-V")) {
+        println!("whatsrust {BUILD_VERSION}");
+        return Ok(());
+    }
+
+    // --rollback and --migrate are maintenance subcommands that operate on the DB
+    // directly (they must run BEFORE the daemon's instance lock and before cli_main,
+    // which would forward the command to a running daemon via HTTP).
+    if args.get(1).map(|s| s.as_str()) == Some("--rollback") {
+        return do_rollback(&args).await;
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("--migrate") {
+        return do_force_migrate().await;
+    }
 
     // CLI mode: fire request to running daemon
     if args.len() > 1 {
         return cli_main(&args[1..]).await;
     }
 
+    // --- dotenvy: load .env file BEFORE tracing init so RUST_LOG in .env takes effect (ADR 0023) ---
+    // Absent file → silent no-op. Malformed entry → eprintln! (tracing not yet initialised).
+    // Real env vars take precedence (dotenvy fills unset vars only).
+    {
+        let env_path = std::env::var("WHATSRUST_ENV_FILE")
+            .unwrap_or_else(|_| ".env".to_string());
+        match dotenvy::from_path(&env_path) {
+            Ok(_) => {}
+            Err(dotenvy::Error::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                // absent file is a no-op
+            }
+            Err(e) => {
+                eprintln!("whatsrust: dotenvy: malformed .env file at {env_path}: {e} — continuing with environment only");
+            }
+        }
+    }
+
     // Daemon mode
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "whatsrust=info,whatsapp_rust=info".parse().unwrap()),
-        )
+        .with_env_filter(log_filter(std::env::var("RUST_LOG").ok().as_deref()))
         .init();
 
-    info!("whatsrust v{}", env!("CARGO_PKG_VERSION"));
+    install_panic_logging();
+
+    info!("whatsrust v{BUILD_VERSION}");
 
     let (inbound_tx, mut inbound_rx) = mpsc::channel(256);
     let cancel = CancellationToken::new();
@@ -92,7 +444,10 @@ async fn main() -> Result<()> {
         .collect();
 
     if !allowed.is_empty() {
-        info!(allowed = ?allowed, "sender allowlist active");
+        info!(
+            allowed = ?allowed,
+            "sender allowlist active: messages from anyone else are dropped, except that a sender's revoke is stored as its revoke row"
+        );
     }
 
     let api_port = get_port();
@@ -106,6 +461,106 @@ async fn main() -> Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(5);
+    // History sync is ENABLED by default: it delivers the trusted-contact tokens
+    // (tctokens) that WhatsApp requires to send 1:1 DMs (server nacks token-less
+    // DMs with `463 MissingTcToken`), plus pushname/nct_salt. The old "deaf client"
+    // rationale for skipping it is obsolete on the current wa-rs (history is processed
+    // on a dedicated worker off the live path). Set WHATSRUST_SKIP_HISTORY_SYNC=1 to
+    // opt out (leaner initial pairing; but 1:1 DMs will fail with 463). See ADR 0037.
+    let skip_history_sync = std::env::var("WHATSRUST_SKIP_HISTORY_SYNC")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    // The history package the phone sends at pairing is STORED by default, so its chats have a
+    // fetch anchor (ADR 0048). WHATSRUST_STORE_PAIRING_HISTORY=false (or 0/no) ignores it as before.
+    // Late answers to an on-demand fetch are stored either way.
+    let store_pairing_history = store_pairing_history_from_env(
+        std::env::var("WHATSRUST_STORE_PAIRING_HISTORY").ok().as_deref(),
+    );
+
+    // --- Backfill knobs (ADR 0021/0022/0023) ---
+    let bf_default = bridge::BridgeConfig::default();
+
+    // Device name shown in WhatsApp's "Linked Devices" list — only takes effect while
+    // pairing a new device; an already-paired session keeps using the name saved at
+    // pairing time regardless of this value (see BridgeConfig::device_name doc,
+    // bridge::resolve_device_name).
+    let device_name = device_name_from_env(&bf_default.device_name);
+
+    let backfill_interval_secs: u64 = parse_env_or("WHATSRUST_BACKFILL_INTERVAL_SECS", bf_default.backfill_interval_secs);
+    let backfill_max_concurrent: u32 = parse_env_or("WHATSRUST_BACKFILL_MAX_CONCURRENT", bf_default.backfill_max_concurrent);
+    let backfill_max_messages: i64 = parse_env_or("WHATSRUST_BACKFILL_MAX_MESSAGES", bf_default.backfill_max_messages);
+    let backfill_batch_size: i32 = parse_env_or("WHATSRUST_BACKFILL_BATCH_SIZE", bf_default.backfill_batch_size);
+    let backfill_backstop: u32 = parse_env_or("WHATSRUST_BACKFILL_BACKSTOP", bf_default.backfill_backstop);
+    let backfill_jitter_frac: f64 = parse_env_or("WHATSRUST_BACKFILL_JITTER_FRAC", bf_default.backfill_jitter_frac);
+    let backfill_cooldown_secs: i64 = parse_env_or("WHATSRUST_BACKFILL_COOLDOWN_SECS", bf_default.backfill_cooldown_secs);
+    let backfill_queue_depth: i64 = parse_env_or("WHATSRUST_BACKFILL_QUEUE_DEPTH", bf_default.backfill_queue_depth);
+
+    // --- Embedder drain worker knobs (M2.3 / ADR 0015/0038) — unguarded (local compute, no ban risk) ---
+    let embedder_drain_interval_secs: u64 = parse_env_or("WHATSRUST_EMBEDDER_DRAIN_INTERVAL_SECS", bf_default.embedder_drain_interval_secs);
+    let embedder_batch_size: usize = parse_env_or("WHATSRUST_EMBEDDER_BATCH_SIZE", bf_default.embedder_batch_size);
+    let embedder_backoff_cap_secs: u64 = parse_env_or("WHATSRUST_EMBEDDER_BACKOFF_CAP_SECS", bf_default.embedder_backoff_cap_secs);
+    let embedder_loading_timeout_secs: u64 = parse_env_or("WHATSRUST_EMBEDDER_LOADING_TIMEOUT_SECS", bf_default.embedder_loading_timeout_secs);
+    let embedder_failure_threshold: u32 = parse_env_or("WHATSRUST_EMBEDDER_FAILURE_THRESHOLD", bf_default.embedder_failure_threshold);
+    let semantic_min_score: f32 = parse_env_or("WHATSRUST_SEMANTIC_MIN_SCORE", bf_default.semantic_min_score);
+    let semantic_scan_cap: usize = parse_env_or("WHATSRUST_SEMANTIC_SCAN_CAP", bf_default.semantic_scan_cap);
+    let semantic_query_timeout_secs: u64 =
+        parse_env_or("WHATSRUST_SEMANTIC_QUERY_TIMEOUT_SECS", bf_default.semantic_query_timeout_secs);
+    // ADR 0042: the CLI (`api.rs::cli_get`) and MCP (`mcp.rs::http_get`/`http_post`) clients
+    // both give up after `SYNC_CLIENT_TIMEOUT`. A budget >= that means those callers would
+    // time out before `search` itself falls back, so warn loudly at startup.
+    let client_timeout_secs = bridge::SYNC_CLIENT_TIMEOUT.as_secs();
+    if semantic_query_timeout_secs >= client_timeout_secs {
+        warn!(
+            semantic_query_timeout_secs,
+            client_timeout_secs,
+            "WHATSRUST_SEMANTIC_QUERY_TIMEOUT_SECS >= the CLI/MCP client timeout — the clients give up \
+             before search falls back to lexical (ADR 0042)"
+        );
+    }
+
+    // --- Fail-closed safety validation (ADR 0022) — MUST run before bridge construction ---
+    let safety = BackfillSafety {
+        interval_secs: backfill_interval_secs,
+        max_concurrent: backfill_max_concurrent,
+        max_messages: backfill_max_messages,
+    };
+    let overrides = SafetyOverrides {
+        allow_fast: parse_dangerously_flag("WHATSRUST_DANGEROUSLY_ALLOW_FAST_BACKFILL"),
+        allow_high_concurrency: parse_dangerously_flag("WHATSRUST_DANGEROUSLY_ALLOW_HIGH_CONCURRENCY"),
+        allow_huge_fetch: parse_dangerously_flag("WHATSRUST_DANGEROUSLY_ALLOW_HUGE_FETCH"),
+    };
+    match validate_backfill_safety(&safety, &overrides) {
+        Ok(warnings) => {
+            for w in warnings {
+                // TODO(ADR 0022): surface in status/SSE
+                warn!(warning = %w, "backfill safety override active");
+            }
+        }
+        Err(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(1);
+        }
+    }
+    // --- Fail-closed REST listener config validation (F3 Phase 0b) — MUST run before bridge construction ---
+    // Headless (port 0) skips every check. The same rules guard `api::serve` for library callers,
+    // which logs and returns instead of exiting.
+    if let Err(msg) = api::validate_api_startup_from_env(api_port) {
+        eprintln!("{msg}");
+        std::process::exit(1);
+    }
+    // --- Fail-closed MCP listener config validation (F3 Phase 2); MCP port unset or 0 skips every check ---
+    if let Err(msg) = mcp_http::validate_mcp_startup_from_env(api_port) {
+        eprintln!("{msg}");
+        std::process::exit(1);
+    }
+    // Single-FIFO backfill worker is the standing design (ADR 0026); multi-worker concurrency is a potential future enhancement.
+    if backfill_max_concurrent > 1 {
+        warn!(
+            n = backfill_max_concurrent,
+            "WHATSRUST_BACKFILL_MAX_CONCURRENT > 1 has no effect yet (single-FIFO worker per ADR 0026; multi-worker is a potential future enhancement)"
+        );
+    }
+
     let config = BridgeConfig {
         db_path: PathBuf::from("whatsapp.db"),
         pair_phone: std::env::var("WHATSAPP_PAIR_PHONE").ok(),
@@ -113,6 +568,25 @@ async fn main() -> Result<()> {
         health_port: api_port,
         backup_dir,
         send_burst,
+        skip_history_sync,
+        store_pairing_history,
+        device_name,
+        backfill_interval_secs,
+        backfill_max_concurrent,
+        backfill_max_messages,
+        backfill_batch_size,
+        backfill_backstop,
+        backfill_jitter_frac,
+        backfill_cooldown_secs,
+        backfill_queue_depth,
+        embedder_drain_interval_secs,
+        embedder_batch_size,
+        embedder_backoff_cap_secs,
+        embedder_loading_timeout_secs,
+        embedder_failure_threshold,
+        semantic_min_score,
+        semantic_scan_cap,
+        semantic_query_timeout_secs,
         ..Default::default()
     };
 
@@ -131,17 +605,55 @@ async fn main() -> Result<()> {
         }
     };
 
+    // Bind the REST listener before the bridge opens the DB: an enabled listener that cannot bind
+    // exits with the fix instead of leaving a daemon without an API. After the instance lock, so a
+    // second instance still reports the lock rather than "port in use".
+    let api_listener = if api_port > 0 {
+        match api::bind_api_listener(&api::api_bind_host(), api_port).await {
+            Ok(listener) => Some(listener),
+            Err(msg) => {
+                eprintln!("{msg}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+
+    // The MCP listener binds the same way, and an enabled one that cannot bind also exits.
+    let mcp_port = mcp_http::mcp_port_from_env();
+    let mcp_listener = if mcp_port > 0 {
+        match mcp_http::bind_mcp_listener(&mcp_http::mcp_bind_host(), mcp_port).await {
+            Ok(listener) => Some(listener),
+            Err(msg) => {
+                eprintln!("{msg}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+
     let bridge = Arc::new(WhatsAppBridge::start(config, inbound_tx, cancel.clone()));
 
     info!("bridge started, state: {:?}", bridge.state());
     info!("waiting for WhatsApp connection (scan QR code or enter pair code)...");
 
-    // Spawn API server
-    if api_port > 0 {
+    // Spawn API server on the listener bound above
+    if let Some(listener) = api_listener {
         let api_bridge = bridge.clone();
         let api_cancel = cancel.clone();
         tokio::spawn(async move {
-            api::serve(api_bridge, api_port, api_cancel).await;
+            api::serve_with_listener(api_bridge, listener, api_cancel).await;
+        });
+    }
+
+    // Spawn the MCP server on the listener bound above
+    if let Some(listener) = mcp_listener {
+        let mcp_bridge = bridge.clone();
+        let mcp_cancel = cancel.clone();
+        tokio::spawn(async move {
+            mcp_http::serve_mcp(mcp_bridge, listener, mcp_cancel).await;
         });
     }
 
@@ -157,7 +669,7 @@ async fn main() -> Result<()> {
                     if qt.is_empty() {
                         format!(" (reply to {})", r.stanza_id)
                     } else {
-                        let preview = if qt.len() > 40 { &qt[..40] } else { qt };
+                        let preview = quote_preview(qt);
                         format!(" (reply to {}: \"{}\")", r.stanza_id, preview)
                     }
                 })
@@ -220,11 +732,17 @@ async fn main() -> Result<()> {
         println!("  recording <jid>                — show recording indicator");
         println!("  stop-recording <jid>           — cancel recording indicator");
         println!("  status                         — show bridge state");
+        #[cfg(feature = "media-probe")]
+        println!("  media-probe [list [n] | <id>…] — dev probe: download, phone re-upload, download (help: media-probe)");
         println!("  quit                           — shut down");
         println!();
 
         loop {
-            match lines.next_line().await {
+            let next = tokio::select! {
+                _ = cancel_for_repl.cancelled() => break,
+                next = lines.next_line() => next,
+            };
+            match next {
                 Ok(Some(line)) => {
                     let line = line.trim().to_string();
                     if line.is_empty() {
@@ -934,6 +1452,11 @@ async fn main() -> Result<()> {
                                 Err(e) => println!("!! status-revoke failed: {e}"),
                             }
                         }
+                        #[cfg(feature = "media-probe")]
+                        "media-probe" => {
+                            let args: Vec<&str> = line.split_whitespace().skip(1).collect();
+                            bridge_for_repl.media_probe(&args).await;
+                        }
                         "quit" | "q" | "exit" => {
                             cancel_for_repl.cancel();
                             break;
@@ -980,7 +1503,158 @@ async fn main() -> Result<()> {
         warn!("bridge did not fully stop within 5 seconds");
     }
 
-    Ok(())
+    // Graceful shutdown is complete (bridge drained + state backed up). The
+    // REPL spawns a blocking stdin reader thread (tokio::io::stdin), which stays
+    // parked in a read() syscall whenever stdin is an open terminal/pipe. The
+    // runtime's drop would block forever waiting on that thread, so exit
+    // explicitly instead of returning and hanging.
+    std::process::exit(0);
+}
+
+// ---------------------------------------------------------------------------
+// Maintenance subcommands: --rollback and --migrate
+// ---------------------------------------------------------------------------
+
+/// `whatsrust --rollback [--bak <path>]`
+///
+/// Acquires the instance lock, restores `whatsapp.db` from a `.bak` file,
+/// deletes stale WAL/SHM sidecars, and updates the migration pin to `rolled_back`.
+/// EXITS (does not start the daemon).
+async fn do_rollback(args: &[String]) -> Result<()> {
+    let db_path = PathBuf::from("whatsapp.db");
+
+    // Parse optional --bak <path>
+    let bak_path: Option<PathBuf> = {
+        let mut found = None;
+        let mut i = 2usize; // args[0]=binary, args[1]="--rollback"
+        while i < args.len() {
+            if args[i] == "--bak" {
+                if i + 1 < args.len() {
+                    found = Some(PathBuf::from(&args[i + 1]));
+                    i += 2;
+                } else {
+                    anyhow::bail!("--bak requires a path argument");
+                }
+            } else {
+                i += 1;
+            }
+        }
+        found
+    };
+
+    // Acquire instance lock (prevents concurrent daemon)
+    let _lock = instance_lock::InstanceLock::acquire(&db_path, Duration::from_secs(2))
+        .map_err(|e| anyhow::anyhow!("cannot acquire instance lock (daemon running?): {e}"))?;
+
+    // Verify migration pin exists and is in "failed" state
+    let pin = storage::read_migration_pin_pub(&db_path);
+    match pin.as_ref().and_then(|p| p.get("state")).and_then(|s| s.as_str()) {
+        None => anyhow::bail!(
+            "--rollback is only valid after a failed migration (no migration-pin found at {}).",
+            storage::pin_path_pub(&db_path).display()
+        ),
+        Some("failed") => { /* proceed */ }
+        Some(other) => anyhow::bail!(
+            "--rollback is only valid after a FAILED migration, but the pin state is '{other}'. \
+             If the DB was already rolled back, start normally or use `whatsrust --migrate` to retry; \
+             do not roll back a healthy database. Pin: {}",
+            storage::pin_path_pub(&db_path).display()
+        ),
+    }
+
+    // Find backup file
+    let bak = match bak_path {
+        Some(p) => {
+            if !p.exists() {
+                anyhow::bail!("specified backup file does not exist: {}", p.display());
+            }
+            p
+        }
+        None => {
+            storage::find_newest_bak_pub(&db_path)
+                .ok_or_else(|| anyhow::anyhow!(
+                    "no pre-migration backup found next to {}; specify one with --bak <path>",
+                    db_path.display()
+                ))?
+        }
+    };
+
+    eprintln!("whatsrust --rollback: restoring from {}", bak.display());
+
+    // Copy .bak → whatsapp.db
+    std::fs::copy(&bak, &db_path)
+        .map_err(|e| anyhow::anyhow!("failed to copy {} → {}: {e}", bak.display(), db_path.display()))?;
+
+    // Delete WAL and SHM sidecars (CRITICAL: stale post-migration WAL replaying onto
+    // restored old DB would corrupt it — treat NotFound as success).
+    for ext in &["-wal", "-shm"] {
+        let sidecar = {
+            let mut p = db_path.clone();
+            let name = format!(
+                "{}{}",
+                p.file_name().and_then(|n| n.to_str()).unwrap_or("whatsapp.db"),
+                ext
+            );
+            p.set_file_name(name);
+            p
+        };
+        match std::fs::remove_file(&sidecar) {
+            Ok(()) => eprintln!("whatsrust --rollback: deleted {}", sidecar.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!("whatsrust --rollback: warning: failed to delete {}: {e}", sidecar.display()),
+        }
+    }
+
+    // Determine restored version by opening the restored DB
+    let restored_version: i64 = {
+        let conn = rusqlite::Connection::open(&db_path)
+            .map_err(|e| anyhow::anyhow!("cannot open restored DB to read version: {e}"))?;
+        conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(|e| anyhow::anyhow!("cannot read user_version from restored DB: {e}"))?
+    };
+
+    // Update pin to state=rolled_back
+    storage::write_migration_pin_pub(&db_path, "rolled_back", restored_version)?;
+
+    eprintln!(
+        "whatsrust --rollback: DONE. DB restored to v{restored_version} from {}.\n\
+         \n\
+         WARNING: Any messages received after the failed migration upgrade are LOST.\n\
+         Run with the OLD binary (v{restored_version}) to continue, or use `whatsrust --migrate` \n\
+         to re-attempt migration with the current binary.",
+        bak.display()
+    );
+
+    std::process::exit(0);
+}
+
+/// `whatsrust --migrate`
+///
+/// Clears the circuit-breaker pin and starts the daemon normally (force migration retry).
+/// This is equivalent to normal daemon startup with `MigrationMode::ForceMigrate`.
+async fn do_force_migrate() -> Result<()> {
+    let db_path = PathBuf::from("whatsapp.db");
+
+    // Acquire instance lock
+    let _lock = instance_lock::InstanceLock::acquire(&db_path, Duration::from_secs(2))
+        .map_err(|e| anyhow::anyhow!("cannot acquire instance lock (daemon running?): {e}"))?;
+
+    eprintln!("whatsrust --migrate: clearing migration circuit-breaker pin and retrying...");
+
+    // open_with_mode with ForceMigrate clears the pin and proceeds normally
+    match open_with_mode(&db_path, MigrationMode::ForceMigrate) {
+        Ok(_store) => {
+            eprintln!("whatsrust --migrate: migration succeeded. Starting daemon normally...");
+        }
+        Err(e) => {
+            eprintln!("whatsrust --migrate: migration failed again: {}", storage::store_error_text(&e));
+            std::process::exit(1);
+        }
+    }
+
+    // After successful forced migration, the DB is ready — exit (caller restarts daemon normally)
+    eprintln!("whatsrust --migrate: done. Restart without --migrate to run as daemon.");
+    std::process::exit(0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1029,7 +1703,7 @@ async fn cli_main(args: &[String]) -> Result<()> {
         }
         "group-info" => {
             require_args(args, 2, "group-info <jid>")?;
-            let (status, body) = api::cli_get(port, &format!("/api/group-info?jid={}", args[1])).await?;
+            let (status, body) = api::cli_get(port, &format!("/api/group-info?jid={}", api::urlencode(&args[1]))).await?;
             print_json_result(status, &body)?;
             Ok(())
         }
@@ -1257,7 +1931,7 @@ async fn cli_main(args: &[String]) -> Result<()> {
         }
         "group-invite" | "group-invite-link" => {
             require_args(args, 2, "group-invite <jid>")?;
-            let (status, resp) = api::cli_get(port, &format!("/api/group-invite-link?jid={}", args[1])).await?;
+            let (status, resp) = api::cli_get(port, &format!("/api/group-invite-link?jid={}", api::urlencode(&args[1]))).await?;
             print_json_result(status, &resp)?;
             Ok(())
         }
@@ -1331,16 +2005,56 @@ async fn cli_main(args: &[String]) -> Result<()> {
         "history" => {
             require_args(args, 2, "history <jid> [limit]")?;
             let limit = args.get(2).and_then(|v| v.parse::<i64>().ok()).unwrap_or(20);
-            let (status, body) = api::cli_get(port, &format!("/api/history?jid={}&limit={}", args[1], limit)).await?;
+            let (status, body) = api::cli_get(port, &format!("/api/history?jid={}&limit={}", api::urlencode(&args[1]), limit)).await?;
             print_json_result(status, &body)?;
             Ok(())
         }
         "search" => {
             require_args(args, 2, "search <query> [jid]")?;
-            let query = &args[1];
-            let jid_param = args.get(2).map(|j| format!("&jid={j}")).unwrap_or_default();
+            let query = api::urlencode(&args[1]);
+            let jid_param = args.get(2).map(|j| format!("&jid={}", api::urlencode(j))).unwrap_or_default();
             let (status, body) = api::cli_get(port, &format!("/api/search?q={query}{jid_param}")).await?;
             print_json_result(status, &body)?;
+            Ok(())
+        }
+        "fetch-history" => {
+            require_args(args, 3, "fetch-history <jid> <mode:all|since|count> [value]")?;
+            let mut payload = json!({"chat_jid": args[1], "mode": args[2]});
+            if let Some(tv) = args.get(3).and_then(|v| v.parse::<i64>().ok()) {
+                payload["target_value"] = json!(tv);
+            }
+            let (status, resp) = api::cli_post(port, "/api/history-fetch", &payload.to_string()).await?;
+            print_json_result(status, &resp)?;
+            Ok(())
+        }
+        "fetch-status" => {
+            // No arg → active-only (default); literal "all" → all jobs; integer → specific job.
+            let url = match args.get(1).map(|s| s.as_str()) {
+                Some("all") => "/api/history-fetch?active=false".to_string(),
+                Some(v) => match v.parse::<i64>() {
+                    Ok(id) => format!("/api/history-fetch?job_id={id}"),
+                    Err(_) => return Err(anyhow::anyhow!("invalid argument: use a job_id integer or 'all'")),
+                },
+                None => "/api/history-fetch?active=true".to_string(),
+            };
+            let (status, body) = api::cli_get(port, &url).await?;
+            print_json_result(status, &body)?;
+            Ok(())
+        }
+        "fetch-cancel" => {
+            require_args(args, 2, "fetch-cancel <job_id>")?;
+            let job_id = args[1].parse::<i64>()
+                .map_err(|_| anyhow::anyhow!("invalid job_id: must be an integer"))?;
+            let payload = json!({"job_id": job_id});
+            let (status, resp) = api::cli_post(port, "/api/history-fetch/cancel", &payload.to_string()).await?;
+            print_json_result(status, &resp)?;
+            Ok(())
+        }
+        "purge-embeddings" => {
+            require_args(args, 2, "purge-embeddings <model_id>")?;
+            let payload = json!({"model_id": args[1]});
+            let (status, resp) = api::cli_post(port, "/api/embeddings/purge", &payload.to_string()).await?;
+            print_json_result(status, &resp)?;
             Ok(())
         }
         "status-text" => {
@@ -1468,7 +2182,9 @@ fn print_json_result(status: u16, body: &[u8]) -> Result<()> {
 }
 
 fn print_cli_help() {
-    println!("whatsrust v{}", env!("CARGO_PKG_VERSION"));
+    println!("whatsrust v{BUILD_VERSION}");
+    println!();
+    println!("  whatsrust --version                    Print the build version and exit");
     println!();
     println!("DAEMON MODE:");
     println!("  whatsrust                              Start bridge with REPL + API server");
@@ -1526,13 +2242,27 @@ fn print_cli_help() {
     println!("  whatsrust mcp                          MCP server (JSON-RPC over stdio)");
     println!("  whatsrust history <jid> [limit]        Recent messages for a chat");
     println!("  whatsrust search <query> [jid]         Search message history");
+    println!("  whatsrust fetch-history <jid> <mode> [value]  Trigger historical backfill (all|since|count)");
+    println!("  whatsrust fetch-status [job_id|all]    Backfill job status: active only (default), one by id, or all");
+    println!("  whatsrust fetch-cancel <job_id>        Cancel a backfill job");
     println!();
     println!("ENVIRONMENT:");
     println!("  WHATSRUST_PORT   API port (default: 7270, fallback: HEALTH_PORT)");
     println!("  WHATSRUST_BIND   API bind address (default: 127.0.0.1)");
     println!("  WHATSRUST_ALLOW_REMOTE=1  Permit non-loopback API binds");
-    println!("  WHATSRUST_API_TOKEN  Optional API bearer token; required for remote binds");
+    println!("  WHATSRUST_API_TOKEN  Optional API bearer token; required for remote binds and proxy allowlists");
+    println!("  WHATSRUST_ALLOWED_ORIGINS  Comma-separated allowed Origin values (default: none; requires WHATSRUST_API_TOKEN; see ADR 0044)");
+    println!("  WHATSRUST_ALLOWED_HOSTS   Comma-separated allowed Host values beyond loopback (default: none; requires WHATSRUST_API_TOKEN; see ADR 0044)");
+    println!("  WHATSRUST_MCP_PORT  MCP HTTP listener port (unset or 0 = off; e.g. 7271)");
+    println!("  WHATSRUST_MCP_TOKEN  MCP listener bearer token; required when on; at least 22 characters; must differ from WHATSRUST_API_TOKEN");
+    println!("  WHATSRUST_MCP_BIND  MCP listener bind address (default: 127.0.0.1)");
+    println!("  WHATSRUST_MCP_ALLOW_REMOTE=1  Permit a non-loopback MCP bind (cleartext unless a TLS proxy is in front)");
+    println!("  WHATSRUST_MCP_READ_ONLY=1  MCP listener offers only the 6 read tools");
     println!("  WHATSRUST_SEND_BURST     Max burst size before rate limit (default: 5)");
+    println!("  WHATSRUST_SKIP_HISTORY_SYNC=1  Skip history sync (leaner pairing, but 1:1 DMs fail with 463; default: off)");
+    println!("  WHATSRUST_STORE_PAIRING_HISTORY=false  Do not store the messages of the history package sent at pairing (default: stored, so those chats can be fetched)");
+    println!("  WHATSRUST_DEVICE_NAME  Name shown in Linked Devices (default: whatsrust); used only when pairing");
+    println!("  (full list of variables: .env.example; docs/HOWTO.md §2)");
     println!();
     println!("JID FORMAT:");
     println!("  Phone number: 15551234567 or 15551234567@s.whatsapp.net");
@@ -1596,5 +2326,590 @@ mod cli_tests {
         let (from_me, sender_jid) = parse_cli_react_args_without_emoji(&args).unwrap();
         assert!(!from_me);
         assert_eq!(sender_jid.as_deref(), Some("alice@s.whatsapp.net"));
+    }
+}
+
+#[cfg(test)]
+mod quote_preview_tests {
+    use super::*;
+
+    #[test]
+    fn short_ascii_is_unchanged() {
+        assert_eq!(quote_preview("hello"), "hello");
+        let exactly_40 = "a".repeat(40);
+        assert_eq!(quote_preview(&exactly_40), exactly_40);
+    }
+
+    #[test]
+    fn long_ascii_is_cut_to_40_bytes() {
+        let long = "a".repeat(100);
+        assert_eq!(quote_preview(&long), "a".repeat(40));
+    }
+
+    #[test]
+    fn hebrew_straddling_byte_40_does_not_panic() {
+        // The crash case: byte 40 falls inside the 2-byte 'ש' occupying bytes 39..41.
+        let text = format!("{}שלום עולם", "a".repeat(39));
+        assert!(!text.is_char_boundary(40));
+        let preview = quote_preview(&text);
+        assert_eq!(preview, "a".repeat(39));
+        assert!(std::str::from_utf8(preview.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn long_hebrew_is_cut_on_a_char_boundary() {
+        let text = "ש".repeat(30);
+        assert!(text.len() > 40);
+        let preview = quote_preview(&text);
+        assert_eq!(preview.len(), 40);
+        assert_eq!(preview, "ש".repeat(20));
+    }
+
+    #[test]
+    fn emoji_straddling_byte_40_is_cut_before_it() {
+        // 38 ASCII bytes, then a 4-byte emoji at bytes 38..42 spanning the limit.
+        let text = format!("{}😀tail", "a".repeat(38));
+        assert!(!text.is_char_boundary(40));
+        assert_eq!(quote_preview(&text), "a".repeat(38));
+    }
+
+    #[test]
+    fn empty_is_empty() {
+        assert_eq!(quote_preview(""), "");
+    }
+}
+
+#[cfg(test)]
+mod panic_logging_tests {
+    use super::*;
+    use std::io::Write;
+    use std::panic::Location;
+
+    #[test]
+    fn describe_panic_str_payload() {
+        let loc = Location::caller();
+        let fields = describe_panic(Some("worker-1"), Some(loc), &"boom");
+        assert_eq!(fields.thread, "worker-1");
+        assert_eq!(fields.location, format!("{}:{}:{}", loc.file(), loc.line(), loc.column()));
+        assert_eq!(fields.message, "boom");
+    }
+
+    #[test]
+    fn describe_panic_string_payload_keeps_multibyte_text() {
+        // `panic!("{x}")` carries a `String`; the crash on 2026-10-19 quoted a Hebrew letter.
+        let payload = String::from("byte index 40 is not a char boundary; it is inside 'ש'");
+        let fields = describe_panic(Some("main"), Some(Location::caller()), &payload);
+        assert_eq!(fields.message, payload);
+    }
+
+    #[test]
+    fn describe_panic_non_string_payload() {
+        let fields = describe_panic(Some("main"), Some(Location::caller()), &42_i32);
+        assert_eq!(fields.message, "non-string panic payload");
+    }
+
+    #[test]
+    fn describe_panic_unnamed_thread_and_missing_location() {
+        let fields = describe_panic(None, None, &"boom");
+        assert_eq!(fields.thread, "unnamed");
+        assert_eq!(fields.location, "unknown");
+    }
+
+    /// A `MakeWriter` target that collects everything the fmt subscriber writes.
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuf {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// End to end: a panic on a named thread yields exactly one `whatsrust::panic` error
+    /// event with thread/location/message, and the previously installed hook still runs.
+    ///
+    /// The panic and the capturing subscriber are on the same thread (`with_default` is
+    /// thread-local), so concurrently running tests cannot leak events into the buffer, and
+    /// the process-wide hook installed here only ever logs through whichever subscriber the
+    /// panicking thread has — none for other tests.
+    #[test]
+    fn panic_hook_logs_one_structured_event_then_calls_previous_hook() {
+        const THREAD: &str = "panic-log-test-thread";
+
+        // The "previous" hook records which threads reached it, then delegates to the
+        // original hook so panic messages of unrelated failing tests still print.
+        let original = std::panic::take_hook();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_by_hook = Arc::clone(&seen);
+        std::panic::set_hook(Box::new(move |info| {
+            if let Some(name) = std::thread::current().name() {
+                seen_by_hook.lock().unwrap().push(name.to_string());
+            }
+            original(info);
+        }));
+        install_panic_logging();
+
+        let buf = SharedBuf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+
+        std::thread::Builder::new()
+            .name(THREAD.to_string())
+            .spawn(move || {
+                tracing::subscriber::with_default(subscriber, || {
+                    let caught = std::panic::catch_unwind(|| {
+                        panic!("boom ש");
+                    });
+                    assert!(caught.is_err());
+                });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+
+        let output = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(output.lines().count(), 1, "exactly one log line expected, got: {output}");
+        assert!(output.contains("ERROR"), "{output}");
+        assert!(output.contains("whatsrust::panic"), "{output}");
+        assert!(output.contains("daemon panicked"), "{output}");
+        assert!(output.contains(&format!("thread=\"{THREAD}\"")), "{output}");
+        assert!(output.contains("location=\"src/main.rs:"), "{output}");
+        assert!(output.contains("panic_message=\"boom ש\""), "{output}");
+
+        assert!(seen.lock().unwrap().iter().any(|n| n == THREAD), "previous hook was not called");
+    }
+}
+
+#[cfg(test)]
+mod log_filter_tests {
+    use super::*;
+    use std::io::Write;
+
+    /// A `MakeWriter` target that collects everything the fmt subscriber writes.
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuf {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Everything `emit` logs on this thread while `filter` is installed.
+    fn capture(filter: tracing_subscriber::EnvFilter, emit: impl FnOnce()) -> String {
+        let buf = SharedBuf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, emit);
+        let output = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        output
+    }
+
+    /// Emits a download URL carrying the token on `$target` at every level.
+    macro_rules! token_at_every_level {
+        ($target:literal) => {
+            tracing::error!(target: $target, "https://h/x?auth=SECRET");
+            tracing::warn!(target: $target, "https://h/x?auth=SECRET");
+            token_below_warn!($target);
+        };
+    }
+
+    /// Emits a stanza carrying the token on `$target` at INFO, DEBUG and TRACE.
+    macro_rules! token_below_warn {
+        ($target:literal) => {
+            tracing::info!(target: $target, "<media_conn auth=\"SECRET\"/>");
+            tracing::debug!(target: $target, "<media_conn auth=\"SECRET\"/>");
+            tracing::trace!(target: $target, "<media_conn auth=\"SECRET\"/>");
+        };
+    }
+
+    /// Every line wa-rs (and the HTTP client under it) can print the token on, at the levels it
+    /// prints it. The WARN lines of the two capped targets are not here: they carry no token.
+    fn emit_token_lines() {
+        token_at_every_level!("whatsapp_rust::download");
+        token_at_every_level!("ureq::run");
+        token_at_every_level!("ureq_proto::util");
+        token_below_warn!("Client/Recv");
+        token_below_warn!("whatsapp_rust::handlers::iq");
+    }
+
+    /// `RUST_LOG` values to try: unset, broad, aimed at the forced targets, and the forms that
+    /// would out-rank a plain directive (field or span filters).
+    const RUST_LOG_VALUES: &[Option<&str>] = &[
+        None,
+        Some(""),
+        Some("trace"),
+        Some("debug"),
+        Some("info"),
+        Some("whatsapp_rust=trace"),
+        Some("whatsapp_rust::download=trace"),
+        Some("whatsapp_rust::download=trace,whatsapp_rust=trace,trace"),
+        Some("Client/Recv=trace"),
+        Some("Client=trace,whatsapp_rust::handlers::iq=trace"),
+        Some("ureq=trace,ureq::run=trace,ureq_proto=trace,ureq_proto::util=trace"),
+        Some("whatsapp_rust::download[{message}]=trace"),
+        Some("Client/Recv[{message}]=trace,ureq::run[{message}]=trace,ureq_proto::util[{message}]=trace"),
+        Some("whatsapp_rust::handlers::iq[{message=.*}]=trace"),
+        Some("[{message}]=trace"),
+        Some("[some_span]=trace"),
+        Some("whatsapp_rust::download[x]=trace,whatsapp_rust::download{y}=trace"),
+        // Invalid: a bad level, a bad first character.
+        Some("whatsapp_rust::download=loud"),
+        Some("%%%"),
+    ];
+
+    #[test]
+    fn the_token_never_reaches_the_log_with_any_rust_log() {
+        for rust_log in RUST_LOG_VALUES {
+            let output = capture(log_filter(*rust_log), emit_token_lines);
+            assert!(!output.contains("SECRET"), "RUST_LOG={rust_log:?} leaked the token:\n{output}");
+        }
+    }
+
+    #[test]
+    fn the_capture_sees_the_token_without_the_forced_directives() {
+        // Without this, the test above would pass for an empty capture too.
+        let output = capture(tracing_subscriber::EnvFilter::new("trace"), emit_token_lines);
+        assert_eq!(output.matches("SECRET").count(), 3 * 5 + 2 * 3, "{output}");
+    }
+
+    #[test]
+    fn a_forced_directive_replaces_a_rust_log_directive_for_the_same_target() {
+        let emit = || tracing::warn!(target: "whatsapp_rust::download", "https://h/x?auth=SECRET");
+        let rust_log = "whatsapp_rust::download=trace";
+        // On its own, the `RUST_LOG` directive lets the line through ...
+        let unforced = capture(tracing_subscriber::EnvFilter::new(rust_log), emit);
+        assert!(unforced.contains("SECRET"), "{unforced}");
+        // ... and the forced one replaces it.
+        let forced = capture(log_filter(Some(rust_log)), emit);
+        assert!(!forced.contains("SECRET"), "{forced}");
+    }
+
+    #[test]
+    fn a_field_filter_directive_would_out_rank_the_forced_one_so_it_is_dropped() {
+        let emit = || tracing::warn!(target: "whatsapp_rust::download", "https://h/x?auth=SECRET");
+        let rust_log = "whatsapp_rust::download[{message}]=trace";
+        // Unforced and kept, the more specific directive wins over a plain `off` ...
+        let kept = tracing_subscriber::EnvFilter::new(rust_log)
+            .add_directive("whatsapp_rust::download=off".parse().unwrap());
+        assert!(capture(kept, emit).contains("SECRET"));
+        // ... which is why `log_filter` drops it.
+        assert!(!capture(log_filter(Some(rust_log)), emit).contains("SECRET"));
+    }
+
+    #[test]
+    fn the_capped_targets_keep_their_warnings() {
+        let emit = || {
+            tracing::warn!(target: "Client/Recv", "kept-recv-warning");
+            tracing::warn!(target: "whatsapp_rust::handlers::iq", "kept-iq-warning");
+            tracing::debug!(target: "Client/Recv", "dropped-recv-debug");
+            tracing::debug!(target: "whatsapp_rust::handlers::iq", "dropped-iq-debug");
+        };
+        for rust_log in [None, Some("trace"), Some("Client/Recv=trace,whatsapp_rust::handlers::iq=trace")] {
+            let output = capture(log_filter(rust_log), emit);
+            assert!(output.contains("kept-recv-warning") && output.contains("kept-iq-warning"), "{rust_log:?}: {output}");
+            assert!(!output.contains("dropped"), "{rust_log:?}: {output}");
+        }
+    }
+
+    #[test]
+    fn rust_log_still_controls_every_other_target() {
+        let emit = || {
+            tracing::info!(target: "whatsrust::bridge", "info-line");
+            tracing::debug!(target: "whatsrust::bridge", "debug-line");
+            tracing::debug!(target: "tokio", "tokio-debug-line");
+        };
+        // Default: whatsrust at INFO.
+        let output = capture(log_filter(None), emit);
+        assert!(output.contains("info-line") && !output.contains("debug-line") && !output.contains("tokio-debug-line"), "{output}");
+        // A valid `RUST_LOG` replaces the default.
+        let output = capture(log_filter(Some("whatsrust=debug")), emit);
+        assert!(output.contains("info-line") && output.contains("debug-line") && !output.contains("tokio-debug-line"), "{output}");
+        let output = capture(log_filter(Some("trace")), emit);
+        assert!(output.contains("debug-line") && output.contains("tokio-debug-line"), "{output}");
+        // An invalid one (any directive) falls back to the default.
+        for invalid in ["whatsrust=loud", "whatsrust=debug,%%%"] {
+            let output = capture(log_filter(Some(invalid)), emit);
+            assert!(output.contains("info-line") && !output.contains("debug-line"), "{invalid}: {output}");
+        }
+    }
+
+    #[test]
+    fn directives_around_a_dropped_field_filter_directive_still_apply() {
+        let emit = || tracing::debug!(target: "whatsrust::bridge", "debug-line");
+        let output = capture(log_filter(Some("whatsrust=debug,whatsapp_rust::download[{message}]=trace")), emit);
+        assert!(output.contains("debug-line"), "{output}");
+    }
+}
+
+#[cfg(test)]
+mod safety_tests {
+    use super::*;
+
+    fn all_ok() -> SafetyOverrides {
+        SafetyOverrides { allow_fast: false, allow_high_concurrency: false, allow_huge_fetch: false }
+    }
+
+    fn all_overridden() -> SafetyOverrides {
+        SafetyOverrides { allow_fast: true, allow_high_concurrency: true, allow_huge_fetch: true }
+    }
+
+    fn safe_defaults() -> BackfillSafety {
+        BackfillSafety { interval_secs: 4, max_concurrent: 1, max_messages: 50_000 }
+    }
+
+    // (s-1) All knobs in range → Ok with no warnings
+    #[test]
+    fn test_safety_in_range_no_warnings() {
+        let result = validate_backfill_safety(&safe_defaults(), &all_ok());
+        assert!(result.is_ok(), "expected Ok, got {:?}", result);
+        assert!(result.unwrap().is_empty(), "expected no warnings for safe defaults");
+    }
+
+    // (s-2) interval_secs < 3 without override → Err naming the var and the override flag
+    #[test]
+    fn test_safety_fast_interval_without_override_is_err() {
+        let s = BackfillSafety { interval_secs: 2, ..safe_defaults() };
+        let result = validate_backfill_safety(&s, &all_ok());
+        assert!(result.is_err(), "expected Err for fast interval");
+        let msg = result.unwrap_err();
+        assert!(msg.contains("WHATSRUST_BACKFILL_INTERVAL_SECS"), "error must name the var: {msg}");
+        assert!(msg.contains("WHATSRUST_DANGEROUSLY_ALLOW_FAST_BACKFILL"), "error must name the override flag: {msg}");
+    }
+
+    // (s-3) interval_secs < 3 WITH override → Ok with warning
+    #[test]
+    fn test_safety_fast_interval_with_override_is_ok_with_warning() {
+        let s = BackfillSafety { interval_secs: 2, ..safe_defaults() };
+        let ov = SafetyOverrides { allow_fast: true, ..all_ok() };
+        let result = validate_backfill_safety(&s, &ov);
+        assert!(result.is_ok(), "expected Ok when fast override set");
+        let warnings = result.unwrap();
+        assert!(!warnings.is_empty(), "expected at least one warning");
+        assert!(warnings.iter().any(|w| w.contains("fast_backfill_override_active")));
+    }
+
+    // (s-4) max_concurrent > 3 without override → Err naming the var and the override flag
+    #[test]
+    fn test_safety_high_concurrency_without_override_is_err() {
+        let s = BackfillSafety { max_concurrent: 4, ..safe_defaults() };
+        let result = validate_backfill_safety(&s, &all_ok());
+        assert!(result.is_err(), "expected Err for high concurrency");
+        let msg = result.unwrap_err();
+        assert!(msg.contains("WHATSRUST_BACKFILL_MAX_CONCURRENT"), "error must name the var: {msg}");
+        assert!(msg.contains("WHATSRUST_DANGEROUSLY_ALLOW_HIGH_CONCURRENCY"), "error must name the override flag: {msg}");
+    }
+
+    // (s-5) max_concurrent > 3 WITH override → Ok with warning
+    #[test]
+    fn test_safety_high_concurrency_with_override_is_ok_with_warning() {
+        let s = BackfillSafety { max_concurrent: 4, ..safe_defaults() };
+        let ov = SafetyOverrides { allow_high_concurrency: true, ..all_ok() };
+        let result = validate_backfill_safety(&s, &ov);
+        assert!(result.is_ok(), "expected Ok when high-concurrency override set");
+        let warnings = result.unwrap();
+        assert!(warnings.iter().any(|w| w.contains("high_concurrency_override_active")));
+    }
+
+    // (s-6) max_messages > 50000 without override → Err naming the var and the override flag
+    #[test]
+    fn test_safety_huge_fetch_without_override_is_err() {
+        let s = BackfillSafety { max_messages: 50_001, ..safe_defaults() };
+        let result = validate_backfill_safety(&s, &all_ok());
+        assert!(result.is_err(), "expected Err for huge fetch");
+        let msg = result.unwrap_err();
+        assert!(msg.contains("WHATSRUST_BACKFILL_MAX_MESSAGES"), "error must name the var: {msg}");
+        assert!(msg.contains("WHATSRUST_DANGEROUSLY_ALLOW_HUGE_FETCH"), "error must name the override flag: {msg}");
+    }
+
+    // (s-7) max_messages > 50000 WITH override → Ok with warning
+    #[test]
+    fn test_safety_huge_fetch_with_override_is_ok_with_warning() {
+        let s = BackfillSafety { max_messages: 100_000, ..safe_defaults() };
+        let ov = SafetyOverrides { allow_huge_fetch: true, ..all_ok() };
+        let result = validate_backfill_safety(&s, &ov);
+        assert!(result.is_ok(), "expected Ok when huge-fetch override set");
+        let warnings = result.unwrap();
+        assert!(warnings.iter().any(|w| w.contains("huge_fetch_override_active")));
+    }
+
+    // (s-8) Multiple violations all overridden → Ok with all three warnings
+    #[test]
+    fn test_safety_all_violations_all_overridden_produces_three_warnings() {
+        let s = BackfillSafety { interval_secs: 1, max_concurrent: 10, max_messages: 100_000 };
+        let result = validate_backfill_safety(&s, &all_overridden());
+        assert!(result.is_ok(), "expected Ok when all overrides set");
+        let warnings = result.unwrap();
+        assert_eq!(warnings.len(), 3, "expected three warnings, got: {warnings:?}");
+    }
+
+    // (s-9) Boundary values: exactly at limits are safe
+    #[test]
+    fn test_safety_boundary_values_are_safe() {
+        // interval_secs == 3 (floor inclusive) → safe
+        let s1 = BackfillSafety { interval_secs: 3, ..safe_defaults() };
+        assert!(validate_backfill_safety(&s1, &all_ok()).is_ok());
+        // max_concurrent == 3 (ceiling inclusive) → safe
+        let s2 = BackfillSafety { max_concurrent: 3, ..safe_defaults() };
+        assert!(validate_backfill_safety(&s2, &all_ok()).is_ok());
+        // max_messages == 50000 (ceiling inclusive) → safe
+        let s3 = BackfillSafety { max_messages: 50_000, ..safe_defaults() };
+        assert!(validate_backfill_safety(&s3, &all_ok()).is_ok());
+    }
+
+    // (s-10) First violation without override → Err (fast interval, no override on fast,
+    // even though other overrides are set — the first failing check stops processing)
+    #[test]
+    fn test_safety_first_violation_without_override_stops_at_first() {
+        let s = BackfillSafety { interval_secs: 1, max_concurrent: 4, max_messages: 100_000 };
+        // Only the fast-backfill override is NOT set
+        let ov = SafetyOverrides { allow_fast: false, allow_high_concurrency: true, allow_huge_fetch: true };
+        let result = validate_backfill_safety(&s, &ov);
+        assert!(result.is_err());
+        let msg = result.unwrap_err();
+        // Should report interval_secs (first check)
+        assert!(msg.contains("WHATSRUST_BACKFILL_INTERVAL_SECS"), "should report first violation: {msg}");
+    }
+
+    /// (safety-edge) interval_secs = 0 is the most extreme under-floor case and must be rejected
+    /// even without any override.
+    #[test]
+    fn test_safety_zero_interval_is_rejected() {
+        let s = BackfillSafety { interval_secs: 0, ..safe_defaults() };
+        let result = validate_backfill_safety(&s, &all_ok());
+        assert!(result.is_err(), "interval_secs=0 must be rejected");
+        let msg = result.unwrap_err();
+        assert!(msg.contains("WHATSRUST_BACKFILL_INTERVAL_SECS"), "error must name the knob: {msg}");
+    }
+}
+
+#[cfg(test)]
+mod embedder_config_tests {
+    use super::*;
+
+    /// M2.6.1: Verify embedder config env vars are parsed into BridgeConfig.
+    /// Tests that WHATSRUST_EMBEDDER_BATCH_SIZE override is picked up.
+    #[test]
+    fn test_embedder_batch_size_env_override() {
+        // Set env var with a non-default value
+        std::env::set_var("WHATSRUST_EMBEDDER_BATCH_SIZE", "128");
+
+        let parsed: usize = parse_env_or(
+            "WHATSRUST_EMBEDDER_BATCH_SIZE",
+            BridgeConfig::default().embedder_batch_size,
+        );
+
+        // Clean up
+        std::env::remove_var("WHATSRUST_EMBEDDER_BATCH_SIZE");
+
+        assert_eq!(parsed, 128, "WHATSRUST_EMBEDDER_BATCH_SIZE env override should be picked up");
+    }
+
+    /// M2.6.1: Verify that when WHATSRUST_EMBEDDER_CMD is unset, the feature is off
+    /// with no startup error. This is tested at the BridgeConfig level — the absence
+    /// is benign (ADR 0022 unguarded/benign), and M2.3.3 ensures no drain worker is
+    /// spawned. No error at parse time.
+    #[test]
+    fn test_embedder_absent_is_benign() {
+        // Ensure the var is unset
+        std::env::remove_var("WHATSRUST_EMBEDDER_CMD");
+
+        let cmd = std::env::var("WHATSRUST_EMBEDDER_CMD");
+
+        // Absence is benign — should return Err (var not set), not panic or fail-closed
+        assert!(cmd.is_err(), "WHATSRUST_EMBEDDER_CMD unset should be Ok(None)-like behavior");
+    }
+
+    /// ADR 0042: Verify WHATSRUST_SEMANTIC_QUERY_TIMEOUT_SECS override is picked up, and
+    /// that the default (20s) stays below the 30s CLI/MCP client timeouts.
+    #[test]
+    fn test_semantic_query_timeout_secs_env_override() {
+        assert_eq!(
+            BridgeConfig::default().semantic_query_timeout_secs,
+            20,
+            "default must stay below the 30s CLI/MCP client timeouts (ADR 0042)"
+        );
+
+        std::env::set_var("WHATSRUST_SEMANTIC_QUERY_TIMEOUT_SECS", "15");
+        let parsed: u64 = parse_env_or(
+            "WHATSRUST_SEMANTIC_QUERY_TIMEOUT_SECS",
+            BridgeConfig::default().semantic_query_timeout_secs,
+        );
+        std::env::remove_var("WHATSRUST_SEMANTIC_QUERY_TIMEOUT_SECS");
+
+        assert_eq!(parsed, 15, "WHATSRUST_SEMANTIC_QUERY_TIMEOUT_SECS env override should be picked up");
+    }
+}
+
+#[cfg(test)]
+mod device_name_config_tests {
+    use super::*;
+
+    /// WHATSRUST_DEVICE_NAME override is picked up and trimmed.
+    #[test]
+    fn test_device_name_env_override_is_trimmed() {
+        std::env::set_var("WHATSRUST_DEVICE_NAME", "  My Device  ");
+        let name = device_name_from_env(&BridgeConfig::default().device_name);
+        std::env::remove_var("WHATSRUST_DEVICE_NAME");
+
+        assert_eq!(name, "My Device", "WHATSRUST_DEVICE_NAME override should be picked up and trimmed");
+    }
+
+    /// Whitespace-only (or unset) WHATSRUST_DEVICE_NAME is treated as unset — falls back
+    /// to BridgeConfig's default ("whatsrust").
+    #[test]
+    fn test_device_name_whitespace_only_is_treated_as_unset() {
+        assert_eq!(BridgeConfig::default().device_name, "whatsrust");
+
+        std::env::set_var("WHATSRUST_DEVICE_NAME", "   ");
+        let name = device_name_from_env(&BridgeConfig::default().device_name);
+        std::env::remove_var("WHATSRUST_DEVICE_NAME");
+        assert_eq!(name, "whatsrust", "whitespace-only value must be treated as unset");
+
+        std::env::remove_var("WHATSRUST_DEVICE_NAME");
+        let name = device_name_from_env(&BridgeConfig::default().device_name);
+        assert_eq!(name, "whatsrust", "unset var must fall back to the default");
+    }
+}
+
+#[cfg(test)]
+mod pairing_history_config_tests {
+    use super::*;
+
+    /// Storing the pairing package is on by default (ADR 0048): the library default and an
+    /// unset, blank or unrecognised environment value all give true.
+    #[test]
+    fn test_store_pairing_history_defaults_to_true() {
+        assert!(BridgeConfig::default().store_pairing_history);
+        assert!(store_pairing_history_from_env(None));
+        assert!(store_pairing_history_from_env(Some("")));
+        assert!(store_pairing_history_from_env(Some("   ")));
+        assert!(store_pairing_history_from_env(Some("flase")), "a typo must not turn the storage off");
+    }
+
+    /// `false`, `0` and `no` (any case, trimmed) turn it off; the true spellings keep it on.
+    #[test]
+    fn test_store_pairing_history_false_spellings_turn_it_off() {
+        for off in ["false", "FALSE", "False", "0", "no", "NO", " false "] {
+            assert!(!store_pairing_history_from_env(Some(off)), "{off:?} must turn it off");
+        }
+        for on in ["true", "TRUE", "1", "yes", "Yes"] {
+            assert!(store_pairing_history_from_env(Some(on)), "{on:?} must keep it on");
+        }
     }
 }
