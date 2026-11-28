@@ -68,9 +68,9 @@ impl QrRender {
                 let top = self.is_dark(x - quiet as isize, y - quiet as isize);
                 let bot = self.is_dark(x - quiet as isize, y + 1 - quiet as isize);
                 let ch = match (top, bot) {
-                    (true, true) => '\u{2588}',   // █ full block
-                    (true, false) => '\u{2580}',  // ▀ upper half
-                    (false, true) => '\u{2584}',  // ▄ lower half
+                    (true, true) => '\u{2588}',  // █ full block
+                    (true, false) => '\u{2580}', // ▀ upper half
+                    (false, true) => '\u{2584}', // ▄ lower half
                     (false, false) => ' ',
                 };
                 out.push(ch);
@@ -87,7 +87,7 @@ impl QrRender {
     pub fn terminal_lines(&self) -> usize {
         let quiet = 2;
         let total = self.size + 2 * quiet;
-        (total + 1) / 2 // ceil(total / 2) since we pack 2 rows per line
+        total.div_ceil(2) // ceil(total / 2) since we pack 2 rows per line
     }
 
     /// Auto-refreshing HTML page with the QR code rendered as an inline SVG.
@@ -207,7 +207,9 @@ mod tests {
         // Should contain ANSI escape codes
         assert!(term.contains("\x1b["));
         // Should contain half-block characters
-        assert!(term.contains('\u{2588}') || term.contains('\u{2580}') || term.contains('\u{2584}'));
+        assert!(
+            term.contains('\u{2588}') || term.contains('\u{2580}') || term.contains('\u{2584}')
+        );
     }
 
     #[test]
@@ -234,5 +236,4 @@ mod tests {
         // PNG magic bytes
         assert_eq!(&png_data[..4], &[0x89, b'P', b'N', b'G']);
     }
-
 }

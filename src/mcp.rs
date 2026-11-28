@@ -67,7 +67,12 @@ struct JsonRpcResponse {
 }
 
 fn json_rpc_ok(id: Value, result: Value) -> JsonRpcResponse {
-    JsonRpcResponse { jsonrpc: "2.0".to_string(), id, result: Some(result), error: None }
+    JsonRpcResponse {
+        jsonrpc: "2.0".to_string(),
+        id,
+        result: Some(result),
+        error: None,
+    }
 }
 
 fn json_rpc_error(id: Value, code: i32, msg: &str) -> JsonRpcResponse {
@@ -81,14 +86,17 @@ fn json_rpc_error(id: Value, code: i32, msg: &str) -> JsonRpcResponse {
 
 fn handle_rpc(req: &JsonRpcRequest, port: u16) -> JsonRpcResponse {
     match req.method.as_str() {
-        "initialize" => json_rpc_ok(req.id.clone(), json!({
-            "protocolVersion": "2024-11-05",
-            "capabilities": { "tools": {} },
-            "serverInfo": {
-                "name": "whatsrust",
-                "version": env!("CARGO_PKG_VERSION")
-            }
-        })),
+        "initialize" => json_rpc_ok(
+            req.id.clone(),
+            json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": "whatsrust",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }),
+        ),
         "notifications/initialized" => json_rpc_ok(req.id.clone(), json!({})),
         "tools/list" => json_rpc_ok(req.id.clone(), json!({ "tools": tool_definitions() })),
         "tools/call" => {
@@ -98,14 +106,24 @@ fn handle_rpc(req: &JsonRpcRequest, port: u16) -> JsonRpcResponse {
             let result = call_tool(name, &args, port);
             json_rpc_ok(req.id.clone(), result)
         }
-        _ => json_rpc_error(req.id.clone(), -32601, &format!("method not found: {}", req.method)),
+        _ => json_rpc_error(
+            req.id.clone(),
+            -32601,
+            &format!("method not found: {}", req.method),
+        ),
     }
 }
 
 fn tool_definitions() -> Vec<Value> {
     vec![
-        tool_def("whatsrust_status", "Get bridge status, metrics, and connection state", json!({"type":"object","properties":{}})),
-        tool_def("whatsrust_send", "Send a text message (optionally with @mentions and/or link preview)",
+        tool_def(
+            "whatsrust_status",
+            "Get bridge status, metrics, and connection state",
+            json!({"type":"object","properties":{}}),
+        ),
+        tool_def(
+            "whatsrust_send",
+            "Send a text message (optionally with @mentions and/or link preview)",
             json!({"type":"object","properties":{
                 "jid":{"type":"string","description":"Recipient JID (phone@s.whatsapp.net or group@g.us)"},
                 "text":{"type":"string","description":"Message text"},
@@ -117,120 +135,202 @@ fn tool_definitions() -> Vec<Value> {
                     "description":{"type":"string","description":"Preview description (og:description)"},
                     "thumbnail_b64":{"type":"string","description":"Base64-encoded JPEG thumbnail"}
                 },"required":["url"]}
-            },"required":["jid","text"]})),
-        tool_def("whatsrust_reply", "Reply to a message (quote)",
+            },"required":["jid","text"]}),
+        ),
+        tool_def(
+            "whatsrust_reply",
+            "Reply to a message (quote)",
             json!({"type":"object","properties":{
                 "jid":{"type":"string"},
                 "id":{"type":"string","description":"Message ID to reply to"},
                 "sender":{"type":"string","description":"Sender JID of the quoted message"},
                 "text":{"type":"string"},
                 "mentions":{"type":"array","items":{"type":"string"},"description":"JIDs to @mention"}
-            },"required":["jid","id","sender","text"]})),
-        tool_def("whatsrust_react", "React to a message with an emoji",
+            },"required":["jid","id","sender","text"]}),
+        ),
+        tool_def(
+            "whatsrust_react",
+            "React to a message with an emoji",
             json!({"type":"object","properties":{
                 "jid":{"type":"string"},
                 "id":{"type":"string","description":"Target message ID"},
                 "emoji":{"type":"string"},
                 "from_me":{"type":"boolean","description":"Whether target is from us (default true)"},
                 "sender_jid":{"type":"string","description":"Target sender JID (required for group reactions when from_me=false)"}
-            },"required":["jid","id","emoji"]})),
-        tool_def("whatsrust_edit", "Edit a previously sent message",
+            },"required":["jid","id","emoji"]}),
+        ),
+        tool_def(
+            "whatsrust_edit",
+            "Edit a previously sent message",
             json!({"type":"object","properties":{
                 "jid":{"type":"string"},"id":{"type":"string"},"text":{"type":"string"}
-            },"required":["jid","id","text"]})),
-        tool_def("whatsrust_revoke", "Delete a message for everyone",
+            },"required":["jid","id","text"]}),
+        ),
+        tool_def(
+            "whatsrust_revoke",
+            "Delete a message for everyone",
             json!({"type":"object","properties":{
                 "jid":{"type":"string"},"id":{"type":"string"}
-            },"required":["jid","id"]})),
-        tool_def("whatsrust_image", "Send an image (base64)",
+            },"required":["jid","id"]}),
+        ),
+        tool_def(
+            "whatsrust_image",
+            "Send an image (base64)",
             json!({"type":"object","properties":{
                 "jid":{"type":"string"},"data":{"type":"string","description":"Base64-encoded image"},
                 "mime":{"type":"string","description":"MIME type (default image/jpeg)"},
                 "caption":{"type":"string"}
-            },"required":["jid","data"]})),
-        tool_def("whatsrust_groups", "List all joined groups", json!({"type":"object","properties":{}})),
-        tool_def("whatsrust_group_info", "Get group details and members",
-            json!({"type":"object","properties":{"jid":{"type":"string"}},"required":["jid"]})),
-        tool_def("whatsrust_history", "Get recent messages for a chat",
+            },"required":["jid","data"]}),
+        ),
+        tool_def(
+            "whatsrust_groups",
+            "List all joined groups",
+            json!({"type":"object","properties":{}}),
+        ),
+        tool_def(
+            "whatsrust_group_info",
+            "Get group details and members",
+            json!({"type":"object","properties":{"jid":{"type":"string"}},"required":["jid"]}),
+        ),
+        tool_def(
+            "whatsrust_history",
+            "Get recent messages for a chat",
             json!({"type":"object","properties":{
                 "jid":{"type":"string"},"limit":{"type":"integer","description":"Max messages (default 20)"},
                 "before":{"type":"integer","description":"Unix timestamp for pagination"}
-            },"required":["jid"]})),
-        tool_def("whatsrust_search", "Search message history",
+            },"required":["jid"]}),
+        ),
+        tool_def(
+            "whatsrust_search",
+            "Search message history",
             json!({"type":"object","properties":{
                 "q":{"type":"string","description":"Search query"},
                 "jid":{"type":"string","description":"Limit to specific chat (optional)"},
                 "limit":{"type":"integer"}
-            },"required":["q"]})),
-        tool_def("whatsrust_typing", "Send typing indicator",
-            json!({"type":"object","properties":{"jid":{"type":"string"}},"required":["jid"]})),
-        tool_def("whatsrust_location", "Send a location pin",
+            },"required":["q"]}),
+        ),
+        tool_def(
+            "whatsrust_typing",
+            "Send typing indicator",
+            json!({"type":"object","properties":{"jid":{"type":"string"}},"required":["jid"]}),
+        ),
+        tool_def(
+            "whatsrust_location",
+            "Send a location pin",
             json!({"type":"object","properties":{
                 "jid":{"type":"string"},"lat":{"type":"number"},"lon":{"type":"number"},
                 "name":{"type":"string"},"address":{"type":"string"}
-            },"required":["jid","lat","lon"]})),
-        tool_def("whatsrust_contact", "Send a contact card",
+            },"required":["jid","lat","lon"]}),
+        ),
+        tool_def(
+            "whatsrust_contact",
+            "Send a contact card",
             json!({"type":"object","properties":{
                 "jid":{"type":"string"},"name":{"type":"string"},"vcard":{"type":"string"}
-            },"required":["jid","name","vcard"]})),
-        tool_def("whatsrust_poll", "Create a poll",
+            },"required":["jid","name","vcard"]}),
+        ),
+        tool_def(
+            "whatsrust_poll",
+            "Create a poll",
             json!({"type":"object","properties":{
                 "jid":{"type":"string"},"question":{"type":"string"},
                 "options":{"type":"array","items":{"type":"string"}},
                 "selectable_count":{"type":"integer","description":"Max selectable options"}
-            },"required":["jid","question","options","selectable_count"]})),
+            },"required":["jid","question","options","selectable_count"]}),
+        ),
         // Chat management
-        tool_def("whatsrust_pin_chat", "Pin a chat to the top",
-            json!({"type":"object","properties":{"jid":{"type":"string"}},"required":["jid"]})),
-        tool_def("whatsrust_unpin_chat", "Unpin a chat",
-            json!({"type":"object","properties":{"jid":{"type":"string"}},"required":["jid"]})),
-        tool_def("whatsrust_mute_chat", "Mute a chat indefinitely",
-            json!({"type":"object","properties":{"jid":{"type":"string"}},"required":["jid"]})),
-        tool_def("whatsrust_unmute_chat", "Unmute a chat",
-            json!({"type":"object","properties":{"jid":{"type":"string"}},"required":["jid"]})),
-        tool_def("whatsrust_archive_chat", "Archive a chat",
-            json!({"type":"object","properties":{"jid":{"type":"string"}},"required":["jid"]})),
-        tool_def("whatsrust_unarchive_chat", "Unarchive a chat",
-            json!({"type":"object","properties":{"jid":{"type":"string"}},"required":["jid"]})),
-        tool_def("whatsrust_mark_read", "Mark a chat as read",
-            json!({"type":"object","properties":{"jid":{"type":"string"}},"required":["jid"]})),
-        tool_def("whatsrust_delete_chat", "Delete a chat and its media",
-            json!({"type":"object","properties":{"jid":{"type":"string"}},"required":["jid"]})),
-        tool_def("whatsrust_delete_for_me", "Delete a message for me only",
+        tool_def(
+            "whatsrust_pin_chat",
+            "Pin a chat to the top",
+            json!({"type":"object","properties":{"jid":{"type":"string"}},"required":["jid"]}),
+        ),
+        tool_def(
+            "whatsrust_unpin_chat",
+            "Unpin a chat",
+            json!({"type":"object","properties":{"jid":{"type":"string"}},"required":["jid"]}),
+        ),
+        tool_def(
+            "whatsrust_mute_chat",
+            "Mute a chat indefinitely",
+            json!({"type":"object","properties":{"jid":{"type":"string"}},"required":["jid"]}),
+        ),
+        tool_def(
+            "whatsrust_unmute_chat",
+            "Unmute a chat",
+            json!({"type":"object","properties":{"jid":{"type":"string"}},"required":["jid"]}),
+        ),
+        tool_def(
+            "whatsrust_archive_chat",
+            "Archive a chat",
+            json!({"type":"object","properties":{"jid":{"type":"string"}},"required":["jid"]}),
+        ),
+        tool_def(
+            "whatsrust_unarchive_chat",
+            "Unarchive a chat",
+            json!({"type":"object","properties":{"jid":{"type":"string"}},"required":["jid"]}),
+        ),
+        tool_def(
+            "whatsrust_mark_read",
+            "Mark a chat as read",
+            json!({"type":"object","properties":{"jid":{"type":"string"}},"required":["jid"]}),
+        ),
+        tool_def(
+            "whatsrust_delete_chat",
+            "Delete a chat and its media",
+            json!({"type":"object","properties":{"jid":{"type":"string"}},"required":["jid"]}),
+        ),
+        tool_def(
+            "whatsrust_delete_for_me",
+            "Delete a message for me only",
             json!({"type":"object","properties":{
                 "jid":{"type":"string"},"id":{"type":"string","description":"Message ID"},
                 "sender":{"type":"string","description":"Sender JID (for group messages from others)"},
                 "from_me":{"type":"boolean","description":"Whether message is from us (default true)"}
-            },"required":["jid","id"]})),
-        tool_def("whatsrust_star", "Star a message",
+            },"required":["jid","id"]}),
+        ),
+        tool_def(
+            "whatsrust_star",
+            "Star a message",
             json!({"type":"object","properties":{
                 "jid":{"type":"string"},"id":{"type":"string","description":"Message ID"},
                 "sender":{"type":"string","description":"Sender JID (for group messages from others)"},
                 "from_me":{"type":"boolean","description":"Whether message is from us (default true)"}
-            },"required":["jid","id"]})),
-        tool_def("whatsrust_unstar", "Unstar a message",
+            },"required":["jid","id"]}),
+        ),
+        tool_def(
+            "whatsrust_unstar",
+            "Unstar a message",
             json!({"type":"object","properties":{
                 "jid":{"type":"string"},"id":{"type":"string","description":"Message ID"},
                 "sender":{"type":"string","description":"Sender JID (for group messages from others)"},
                 "from_me":{"type":"boolean","description":"Whether message is from us (default true)"}
-            },"required":["jid","id"]})),
-        tool_def("whatsrust_status_text", "Post a text status/story to specified recipients",
+            },"required":["jid","id"]}),
+        ),
+        tool_def(
+            "whatsrust_status_text",
+            "Post a text status/story to specified recipients",
             json!({"type":"object","properties":{
                 "recipients":{"type":"array","items":{"type":"string"},"description":"Phone numbers of recipients"},
                 "text":{"type":"string","description":"Status text"},
                 "background_argb":{"type":"integer","description":"Background color as 0xAARRGGBB (default 0xFF1E6E4F)"},
                 "font":{"type":"integer","description":"Font style 0-4 (default 0)"},
                 "privacy":{"type":"string","description":"contacts|allowlist|denylist (default contacts)"}
-            },"required":["recipients","text"]})),
-        tool_def("whatsrust_status_image", "Post an image status/story",
+            },"required":["recipients","text"]}),
+        ),
+        tool_def(
+            "whatsrust_status_image",
+            "Post an image status/story",
             json!({"type":"object","properties":{
                 "recipients":{"type":"array","items":{"type":"string"}},
                 "data":{"type":"string","description":"Base64-encoded image"},
                 "mime":{"type":"string","description":"MIME type (default image/jpeg)"},
                 "caption":{"type":"string"},
                 "privacy":{"type":"string"}
-            },"required":["recipients","data"]})),
-        tool_def("whatsrust_status_video", "Post a video status/story",
+            },"required":["recipients","data"]}),
+        ),
+        tool_def(
+            "whatsrust_status_video",
+            "Post a video status/story",
             json!({"type":"object","properties":{
                 "recipients":{"type":"array","items":{"type":"string"}},
                 "data":{"type":"string","description":"Base64-encoded video"},
@@ -238,13 +338,17 @@ fn tool_definitions() -> Vec<Value> {
                 "caption":{"type":"string"},
                 "seconds":{"type":"integer","description":"Duration in seconds"},
                 "privacy":{"type":"string"}
-            },"required":["recipients","data"]})),
-        tool_def("whatsrust_status_revoke", "Revoke a previously posted status/story",
+            },"required":["recipients","data"]}),
+        ),
+        tool_def(
+            "whatsrust_status_revoke",
+            "Revoke a previously posted status/story",
             json!({"type":"object","properties":{
                 "recipients":{"type":"array","items":{"type":"string"},"description":"Same recipients as original post"},
                 "message_id":{"type":"string","description":"ID returned when status was posted"},
                 "privacy":{"type":"string"}
-            },"required":["recipients","message_id"]})),
+            },"required":["recipients","message_id"]}),
+        ),
     ]
 }
 
@@ -265,7 +369,9 @@ fn call_tool(name: &str, args: &Value, port: u16) -> Value {
             let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(20);
             let before = args.get("before").and_then(|v| v.as_i64());
             let mut url = format!("/api/history?jid={jid}&limit={limit}");
-            if let Some(b) = before { url.push_str(&format!("&before={b}")); }
+            if let Some(b) = before {
+                url.push_str(&format!("&before={b}"));
+            }
             http_get(port, &url)
         }
         "whatsrust_search" => {
@@ -273,7 +379,9 @@ fn call_tool(name: &str, args: &Value, port: u16) -> Value {
             let jid = args.get("jid").and_then(|v| v.as_str());
             let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(20);
             let mut url = format!("/api/search?q={q}&limit={limit}");
-            if let Some(j) = jid { url.push_str(&format!("&jid={j}")); }
+            if let Some(j) = jid {
+                url.push_str(&format!("&jid={j}"));
+            }
             http_get(port, &url)
         }
         "whatsrust_send" => http_post(port, "/api/send?sync=true", args),
@@ -318,18 +426,24 @@ fn http_get(port: u16, path: &str) -> Result<String, String> {
     let host = mcp_connect_host();
     let mut stream = TcpStream::connect((&*host, port))
         .map_err(|e| format!("cannot connect to daemon on {host}:{port}: {e}"))?;
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(30))).ok();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .ok();
 
-    let auth = std::env::var("WHATSRUST_API_TOKEN").ok()
+    let auth = std::env::var("WHATSRUST_API_TOKEN")
+        .ok()
         .map(|t| format!("Authorization: Bearer {t}\r\n"))
         .unwrap_or_default();
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\n{auth}Connection: close\r\n\r\n");
+    let req =
+        format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\n{auth}Connection: close\r\n\r\n");
     std::io::Write::write_all(&mut stream, req.as_bytes())
         .map_err(|e| format!("write failed: {e}"))?;
     stream.shutdown(std::net::Shutdown::Write).ok();
 
     let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).map_err(|e| format!("read failed: {e}"))?;
+    stream
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read failed: {e}"))?;
     extract_http_body(&buf)
 }
 
@@ -341,10 +455,13 @@ fn http_post(port: u16, path: &str, body: &Value) -> Result<String, String> {
     let host = mcp_connect_host();
     let mut stream = TcpStream::connect((&*host, port))
         .map_err(|e| format!("cannot connect to daemon on {host}:{port}: {e}"))?;
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(30))).ok();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .ok();
 
     let body_str = serde_json::to_string(body).unwrap();
-    let auth = std::env::var("WHATSRUST_API_TOKEN").ok()
+    let auth = std::env::var("WHATSRUST_API_TOKEN")
+        .ok()
         .map(|t| format!("Authorization: Bearer {t}\r\n"))
         .unwrap_or_default();
     let req = format!(
@@ -356,12 +473,15 @@ fn http_post(port: u16, path: &str, body: &Value) -> Result<String, String> {
     stream.shutdown(std::net::Shutdown::Write).ok();
 
     let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).map_err(|e| format!("read failed: {e}"))?;
+    stream
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read failed: {e}"))?;
     extract_http_body(&buf)
 }
 
 fn extract_http_body(raw: &[u8]) -> Result<String, String> {
-    let header_end = raw.windows(4)
+    let header_end = raw
+        .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .ok_or("invalid HTTP response")?;
     let header_str = String::from_utf8_lossy(&raw[..header_end]);

@@ -332,7 +332,11 @@ impl Store {
     /// Mark an outbound message as successfully sent.
     /// Atomically mark a job as sent AND record its WA message ID in one write.
     /// Prevents the race where a receipt arrives between separate sent/wa_id updates.
-    pub async fn mark_outbound_sent_with_id(&self, id: i64, wa_message_id: Option<&str>) -> Result<()> {
+    pub async fn mark_outbound_sent_with_id(
+        &self,
+        id: i64,
+        wa_message_id: Option<&str>,
+    ) -> Result<()> {
         let ts = now_secs();
         let wa = wa_message_id.map(|s| s.to_owned());
         self.run(move |c| {
@@ -517,7 +521,6 @@ impl Store {
         .await
     }
 
-
     /// Update delivery status for a job identified by its WhatsApp message ID.
     pub async fn update_delivery_status(&self, wa_message_id: &str, status: &str) -> Result<()> {
         let wa = wa_message_id.to_owned();
@@ -575,12 +578,19 @@ impl Store {
         before_ts: Option<i64>,
     ) -> Result<Vec<InboundRow>> {
         let cj = chat_jid.map(|s| s.to_owned());
-        let q = query.map(|s| format!("%{}%", s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
+        let q = query.map(|s| {
+            format!(
+                "%{}%",
+                s.replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_")
+            )
+        });
         let before = before_ts.unwrap_or(i64::MAX);
         self.run(move |c| {
             let mut sql = String::from(
                 "SELECT id, chat_jid, sender_jid, message_id, content_kind, body_text, timestamp
-                 FROM inbound_messages WHERE timestamp < ?1"
+                 FROM inbound_messages WHERE timestamp < ?1",
             );
             let mut params_vec: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(before)];
             if let Some(ref jid) = cj {
@@ -588,26 +598,36 @@ impl Store {
                 params_vec.push(Box::new(jid.clone()));
             }
             if let Some(ref search) = q {
-                sql.push_str(&format!(" AND body_text LIKE ?{} ESCAPE '\\'", params_vec.len() + 1));
+                sql.push_str(&format!(
+                    " AND body_text LIKE ?{} ESCAPE '\\'",
+                    params_vec.len() + 1
+                ));
                 params_vec.push(Box::new(search.clone()));
             }
-            sql.push_str(&format!(" ORDER BY timestamp DESC LIMIT ?{}", params_vec.len() + 1));
+            sql.push_str(&format!(
+                " ORDER BY timestamp DESC LIMIT ?{}",
+                params_vec.len() + 1
+            ));
             params_vec.push(Box::new(limit));
 
-            let params_refs: Vec<&dyn rusqlite::types::ToSql> = params_vec.iter().map(|p| p.as_ref()).collect();
+            let params_refs: Vec<&dyn rusqlite::types::ToSql> =
+                params_vec.iter().map(|p| p.as_ref()).collect();
             let mut stmt = c.prepare(&sql).map_err(db_err)?;
-            let rows = stmt.query_map(params_refs.as_slice(), |row| {
-                Ok(InboundRow {
-                    id: row.get(0)?,
-                    chat_jid: row.get(1)?,
-                    sender_jid: row.get(2)?,
-                    message_id: row.get(3)?,
-                    content_kind: row.get(4)?,
-                    body_text: row.get(5)?,
-                    timestamp: row.get(6)?,
+            let rows = stmt
+                .query_map(params_refs.as_slice(), |row| {
+                    Ok(InboundRow {
+                        id: row.get(0)?,
+                        chat_jid: row.get(1)?,
+                        sender_jid: row.get(2)?,
+                        message_id: row.get(3)?,
+                        content_kind: row.get(4)?,
+                        body_text: row.get(5)?,
+                        timestamp: row.get(6)?,
+                    })
                 })
-            }).map_err(db_err)?;
-            rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db_err)
+                .map_err(db_err)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(db_err)
         })
         .await
     }
@@ -623,6 +643,21 @@ impl Store {
                 )
                 .map_err(db_err)? as u32;
             Ok(n)
+        })
+        .await
+    }
+
+    /// Look up the stored sender JID for an inbound message by WhatsApp ID.
+    pub async fn get_inbound_sender(&self, message_id: &str) -> Result<Option<String>> {
+        let mid = message_id.to_owned();
+        self.run(move |c| {
+            c.query_row(
+                "SELECT sender_jid FROM inbound_messages WHERE message_id = ?1 LIMIT 1",
+                params![mid],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(db_err)
         })
         .await
     }
@@ -647,7 +682,11 @@ impl Store {
     // -----------------------------------------------------------------------
 
     /// Prune old data from the database. Returns counts of deleted rows.
-    pub async fn prune_old_data(&self, sent_retention_secs: i64, inbound_retention_secs: i64) -> Result<PruneStats> {
+    pub async fn prune_old_data(
+        &self,
+        sent_retention_secs: i64,
+        inbound_retention_secs: i64,
+    ) -> Result<PruneStats> {
         let sent_cutoff = now_secs() - sent_retention_secs;
         let inbound_cutoff = now_secs() - inbound_retention_secs;
         self.run(move |c| {
@@ -742,9 +781,8 @@ impl Store {
         let chat_jid = chat_jid.to_string();
         let poll_id = poll_id.to_string();
         let enc_key = enc_key.to_vec();
-        let options_json = serde_json::to_string(options).map_err(|e| {
-            StoreError::Serialization(format!("poll options: {e}"))
-        })?;
+        let options_json = serde_json::to_string(options)
+            .map_err(|e| StoreError::Serialization(format!("poll options: {e}")))?;
         self.run(move |c| {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -825,8 +863,9 @@ fn run_schema_migrations(conn: &Connection, from_version: i64) -> Result<()> {
                 > 0;
             if !has_col {
                 conn.execute_batch(
-                    "ALTER TABLE outbound_queue ADD COLUMN retry_after INTEGER NOT NULL DEFAULT 0;"
-                ).map_err(db_err)?;
+                    "ALTER TABLE outbound_queue ADD COLUMN retry_after INTEGER NOT NULL DEFAULT 0;",
+                )
+                .map_err(db_err)?;
             }
         }
 
@@ -840,8 +879,9 @@ fn run_schema_migrations(conn: &Connection, from_version: i64) -> Result<()> {
                     options_json TEXT NOT NULL,
                     created_at INTEGER NOT NULL,
                     PRIMARY KEY (chat_jid, poll_id)
-                );"
-            ).map_err(db_err)?;
+                );",
+            )
+            .map_err(db_err)?;
         }
 
         if from_version < 5 {
@@ -875,8 +915,9 @@ fn run_schema_migrations(conn: &Connection, from_version: i64) -> Result<()> {
             conn.execute_batch(
                 "UPDATE outbound_queue SET payload_json = json_object('text', payload)
                  WHERE op_kind = 'text' AND payload_json = '{}'
-                 AND payload != '';"
-            ).map_err(db_err)?;
+                 AND payload != '';",
+            )
+            .map_err(db_err)?;
 
             // Add better index for the typed queue
             conn.execute_batch(
@@ -923,8 +964,9 @@ fn run_schema_migrations(conn: &Connection, from_version: i64) -> Result<()> {
                      message_bytes BLOB NOT NULL,
                      timestamp INTEGER NOT NULL,
                      PRIMARY KEY (chat_jid, message_id)
-                 );"
-            ).map_err(db_err)?;
+                 );",
+            )
+            .map_err(db_err)?;
 
             // Add new device columns (idempotent check).
             let add_dev_col = |col: &str, def: &str| -> std::result::Result<(), StoreError> {
@@ -936,10 +978,8 @@ fn run_schema_migrations(conn: &Connection, from_version: i64) -> Result<()> {
                     .unwrap_or(0)
                     > 0;
                 if !exists {
-                    conn.execute_batch(&format!(
-                        "ALTER TABLE device ADD COLUMN {col} {def};"
-                    ))
-                    .map_err(db_err)?;
+                    conn.execute_batch(&format!("ALTER TABLE device ADD COLUMN {col} {def};"))
+                        .map_err(db_err)?;
                 }
                 Ok(())
             };
@@ -1746,7 +1786,7 @@ impl ProtocolStore for Store {
                 )
                 .optional()
                 .map_err(db_err)?;
-            Ok(stored.map_or(false, |s| s == cbk))
+            Ok(stored.is_some_and(|s| s == cbk))
         })
         .await
     }
@@ -2036,7 +2076,11 @@ mod tests {
         let backup_path = store.perform_backup(&backup_dir, 3).unwrap();
 
         let dir_mode = std::fs::metadata(&backup_dir).unwrap().permissions().mode() & 0o777;
-        let file_mode = std::fs::metadata(&backup_path).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&backup_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(dir_mode, 0o700);
         assert_eq!(file_mode, 0o600);
 

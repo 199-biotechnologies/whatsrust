@@ -4,8 +4,8 @@
 //! All endpoints return JSON. Media endpoints accept local file paths.
 
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::Semaphore;
@@ -41,7 +41,10 @@ struct HttpRequest {
 
 impl HttpRequest {
     fn query_get(&self, key: &str) -> Option<&str> {
-        self.query.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+        self.query
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
     }
 
     fn header_get(&self, key: &str) -> Option<&str> {
@@ -108,7 +111,10 @@ fn json_err(status: u16, msg: &str) -> Vec<u8> {
         504 => "timeout",
         _ => "internal_error",
     };
-    json_response(status, &json!({"ok": false, "code": code, "error": msg}).to_string())
+    json_response(
+        status,
+        &json!({"ok": false, "code": code, "error": msg}).to_string(),
+    )
 }
 
 fn parse_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Vec<u8>> {
@@ -120,7 +126,10 @@ fn bridge_err(e: anyhow::Error) -> Vec<u8> {
     let msg = e.to_string();
     let status = if msg.contains("not connected") || msg.contains("no client") {
         503
-    } else if msg.contains("bad JID") || msg.contains("empty JID") || msg.contains("required for group") {
+    } else if msg.contains("bad JID")
+        || msg.contains("empty JID")
+        || msg.contains("required for group")
+    {
         400
     } else if msg.contains("timed out") {
         504
@@ -266,7 +275,11 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> Option<HttpRequest>
         || path.starts_with("/api/view-once")
         || path.starts_with("/api/status-image")
         || path.starts_with("/api/status-video");
-    let max_body: usize = if is_media_route { 70 * 1024 * 1024 } else { 1024 * 1024 };
+    let max_body: usize = if is_media_route {
+        70 * 1024 * 1024
+    } else {
+        1024 * 1024
+    };
     if content_length > max_body {
         return None;
     }
@@ -322,53 +335,109 @@ async fn handle_request(bridge: &WhatsAppBridge, req: &HttpRequest, is_loopback:
         ("GET", "/api/search") => handle_search(bridge, req).await,
 
         // Messaging
-        ("POST", "/api/send") => handle_send(bridge, &req.body, req.query_get("sync") == Some("true")).await,
+        ("POST", "/api/send") => {
+            handle_send(bridge, &req.body, req.query_get("sync") == Some("true")).await
+        }
         ("POST", "/api/reply") => handle_reply(bridge, &req.body).await,
         ("POST", "/api/edit") => handle_edit(bridge, &req.body).await,
         ("POST", "/api/react") => handle_react(bridge, &req.body).await,
         ("POST", "/api/unreact") => handle_unreact(bridge, &req.body).await,
         ("POST", "/api/revoke") => handle_revoke(bridge, &req.body).await,
-        ("POST", "/api/image") => handle_media(bridge, &req.body, is_loopback, MediaKind::Image).await,
-        ("POST", "/api/video") => handle_media(bridge, &req.body, is_loopback, MediaKind::Video).await,
-        ("POST", "/api/audio") => handle_media(bridge, &req.body, is_loopback, MediaKind::Audio).await,
+        ("POST", "/api/image") => {
+            handle_media(bridge, &req.body, is_loopback, MediaKind::Image).await
+        }
+        ("POST", "/api/video") => {
+            handle_media(bridge, &req.body, is_loopback, MediaKind::Video).await
+        }
+        ("POST", "/api/audio") => {
+            handle_media(bridge, &req.body, is_loopback, MediaKind::Audio).await
+        }
         ("POST", "/api/doc") => handle_media(bridge, &req.body, is_loopback, MediaKind::Doc).await,
-        ("POST", "/api/sticker") => handle_media(bridge, &req.body, is_loopback, MediaKind::Sticker).await,
+        ("POST", "/api/sticker") => {
+            handle_media(bridge, &req.body, is_loopback, MediaKind::Sticker).await
+        }
         ("POST", "/api/location") => handle_location(bridge, &req.body).await,
         ("POST", "/api/contact") => handle_contact(bridge, &req.body).await,
         ("POST", "/api/forward") => handle_forward(bridge, &req.body).await,
         ("POST", "/api/poll") => handle_poll(bridge, &req.body).await,
-        ("POST", "/api/view-once-image") => handle_media(bridge, &req.body, is_loopback, MediaKind::ViewOnceImage).await,
-        ("POST", "/api/view-once-video") => handle_media(bridge, &req.body, is_loopback, MediaKind::ViewOnceVideo).await,
-        ("POST", "/api/typing") => handle_jid_action(bridge, &req.body, JidAction::StartTyping).await,
-        ("POST", "/api/stop-typing") => handle_jid_action(bridge, &req.body, JidAction::StopTyping).await,
-        ("POST", "/api/recording") => handle_jid_action(bridge, &req.body, JidAction::StartRecording).await,
-        ("POST", "/api/stop-recording") => handle_jid_action(bridge, &req.body, JidAction::StopRecording).await,
-        ("POST", "/api/subscribe-presence") => handle_jid_action(bridge, &req.body, JidAction::SubscribePresence).await,
+        ("POST", "/api/view-once-image") => {
+            handle_media(bridge, &req.body, is_loopback, MediaKind::ViewOnceImage).await
+        }
+        ("POST", "/api/view-once-video") => {
+            handle_media(bridge, &req.body, is_loopback, MediaKind::ViewOnceVideo).await
+        }
+        ("POST", "/api/typing") => {
+            handle_jid_action(bridge, &req.body, JidAction::StartTyping).await
+        }
+        ("POST", "/api/stop-typing") => {
+            handle_jid_action(bridge, &req.body, JidAction::StopTyping).await
+        }
+        ("POST", "/api/recording") => {
+            handle_jid_action(bridge, &req.body, JidAction::StartRecording).await
+        }
+        ("POST", "/api/stop-recording") => {
+            handle_jid_action(bridge, &req.body, JidAction::StopRecording).await
+        }
+        ("POST", "/api/subscribe-presence") => {
+            handle_jid_action(bridge, &req.body, JidAction::SubscribePresence).await
+        }
 
         // Group management
         ("POST", "/api/group-create") => handle_group_create(bridge, &req.body).await,
         ("POST", "/api/group-subject") => handle_group_subject(bridge, &req.body).await,
         ("POST", "/api/group-description") => handle_group_description(bridge, &req.body).await,
-        ("POST", "/api/group-leave") => handle_jid_action(bridge, &req.body, JidAction::GroupLeave).await,
+        ("POST", "/api/group-leave") => {
+            handle_jid_action(bridge, &req.body, JidAction::GroupLeave).await
+        }
         ("GET", "/api/group-invite-link") => handle_group_invite_link(bridge, req).await,
-        ("POST", "/api/group-add") => handle_group_participants(bridge, &req.body, ParticipantAction::Add).await,
-        ("POST", "/api/group-remove") => handle_group_participants(bridge, &req.body, ParticipantAction::Remove).await,
-        ("POST", "/api/group-promote") => handle_group_participants(bridge, &req.body, ParticipantAction::Promote).await,
-        ("POST", "/api/group-demote") => handle_group_participants(bridge, &req.body, ParticipantAction::Demote).await,
+        ("POST", "/api/group-add") => {
+            handle_group_participants(bridge, &req.body, ParticipantAction::Add).await
+        }
+        ("POST", "/api/group-remove") => {
+            handle_group_participants(bridge, &req.body, ParticipantAction::Remove).await
+        }
+        ("POST", "/api/group-promote") => {
+            handle_group_participants(bridge, &req.body, ParticipantAction::Promote).await
+        }
+        ("POST", "/api/group-demote") => {
+            handle_group_participants(bridge, &req.body, ParticipantAction::Demote).await
+        }
 
         // Chat management
         ("POST", "/api/pin-chat") => handle_jid_action(bridge, &req.body, JidAction::PinChat).await,
-        ("POST", "/api/unpin-chat") => handle_jid_action(bridge, &req.body, JidAction::UnpinChat).await,
-        ("POST", "/api/mute-chat") => handle_jid_action(bridge, &req.body, JidAction::MuteChat).await,
-        ("POST", "/api/unmute-chat") => handle_jid_action(bridge, &req.body, JidAction::UnmuteChat).await,
-        ("POST", "/api/archive-chat") => handle_jid_action(bridge, &req.body, JidAction::ArchiveChat).await,
-        ("POST", "/api/unarchive-chat") => handle_jid_action(bridge, &req.body, JidAction::UnarchiveChat).await,
-        ("POST", "/api/mark-read") => handle_jid_action(bridge, &req.body, JidAction::MarkRead).await,
-        ("POST", "/api/mark-unread") => handle_jid_action(bridge, &req.body, JidAction::MarkUnread).await,
-        ("POST", "/api/delete-chat") => handle_jid_action(bridge, &req.body, JidAction::DeleteChat).await,
-        ("POST", "/api/delete-for-me") => handle_message_action(bridge, &req.body, MessageAction::DeleteForMe).await,
-        ("POST", "/api/star") => handle_message_action(bridge, &req.body, MessageAction::Star).await,
-        ("POST", "/api/unstar") => handle_message_action(bridge, &req.body, MessageAction::Unstar).await,
+        ("POST", "/api/unpin-chat") => {
+            handle_jid_action(bridge, &req.body, JidAction::UnpinChat).await
+        }
+        ("POST", "/api/mute-chat") => {
+            handle_jid_action(bridge, &req.body, JidAction::MuteChat).await
+        }
+        ("POST", "/api/unmute-chat") => {
+            handle_jid_action(bridge, &req.body, JidAction::UnmuteChat).await
+        }
+        ("POST", "/api/archive-chat") => {
+            handle_jid_action(bridge, &req.body, JidAction::ArchiveChat).await
+        }
+        ("POST", "/api/unarchive-chat") => {
+            handle_jid_action(bridge, &req.body, JidAction::UnarchiveChat).await
+        }
+        ("POST", "/api/mark-read") => {
+            handle_jid_action(bridge, &req.body, JidAction::MarkRead).await
+        }
+        ("POST", "/api/mark-unread") => {
+            handle_jid_action(bridge, &req.body, JidAction::MarkUnread).await
+        }
+        ("POST", "/api/delete-chat") => {
+            handle_jid_action(bridge, &req.body, JidAction::DeleteChat).await
+        }
+        ("POST", "/api/delete-for-me") => {
+            handle_message_action(bridge, &req.body, MessageAction::DeleteForMe).await
+        }
+        ("POST", "/api/star") => {
+            handle_message_action(bridge, &req.body, MessageAction::Star).await
+        }
+        ("POST", "/api/unstar") => {
+            handle_message_action(bridge, &req.body, MessageAction::Unstar).await
+        }
 
         // Status/story
         ("POST", "/api/status-text") => handle_status_text(bridge, &req.body).await,
@@ -423,7 +492,10 @@ fn handle_qr(bridge: &WhatsAppBridge, req: &HttpRequest) -> Vec<u8> {
                 })),
             }
         }
-        None => json_err(404, "no QR code available (already paired or not yet generated)"),
+        None => json_err(
+            404,
+            "no QR code available (already paired or not yet generated)",
+        ),
     }
 }
 
@@ -432,11 +504,13 @@ async fn handle_groups(bridge: &WhatsAppBridge) -> Vec<u8> {
         Ok(groups) => {
             let list: Vec<serde_json::Value> = groups
                 .iter()
-                .map(|g| json!({
-                    "jid": g.jid,
-                    "subject": g.subject,
-                    "participant_count": g.participants.len(),
-                }))
+                .map(|g| {
+                    json!({
+                        "jid": g.jid,
+                        "subject": g.subject,
+                        "participant_count": g.participants.len(),
+                    })
+                })
                 .collect();
             json_ok(json!({ "groups": list }))
         }
@@ -451,13 +525,16 @@ async fn handle_group_info(bridge: &WhatsAppBridge, req: &HttpRequest) -> Vec<u8
     };
     match bridge.get_group_info(jid).await {
         Ok(info) => {
-            let participants: Vec<serde_json::Value> = info.participants
+            let participants: Vec<serde_json::Value> = info
+                .participants
                 .iter()
-                .map(|p| json!({
-                    "jid": p.jid,
-                    "phone": p.phone,
-                    "is_admin": p.is_admin,
-                }))
+                .map(|p| {
+                    json!({
+                        "jid": p.jid,
+                        "phone": p.phone,
+                        "is_admin": p.is_admin,
+                    })
+                })
                 .collect();
             json_ok(json!({
                 "jid": info.jid,
@@ -484,16 +561,28 @@ struct SendReq {
 }
 
 async fn handle_send(bridge: &WhatsAppBridge, body: &[u8], sync: bool) -> Vec<u8> {
-    let req: SendReq = match parse_body(body) { Ok(r) => r, Err(e) => return e };
+    let req: SendReq = match parse_body(body) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
     if sync {
         // Reject features not supported in sync mode — prevents silent data loss
         if req.link_preview.is_some() {
-            return json_err(400, "link_preview is not supported with ?sync=true (use async mode)");
+            return json_err(
+                400,
+                "link_preview is not supported with ?sync=true (use async mode)",
+            );
         }
         if req.schedule_at.is_some() {
-            return json_err(400, "schedule_at is not supported with ?sync=true (use async mode)");
+            return json_err(
+                400,
+                "schedule_at is not supported with ?sync=true (use async mode)",
+            );
         }
-        match bridge.send_message_with_id_mentioned(&req.jid, &req.text, &req.mentions).await {
+        match bridge
+            .send_message_with_id_mentioned(&req.jid, &req.text, &req.mentions)
+            .await
+        {
             Ok(id) => json_ok_id(&id),
             Err(e) => bridge_err(e),
         }
@@ -507,9 +596,24 @@ async fn handle_send(bridge: &WhatsAppBridge, body: &[u8], sync: bool) -> Vec<u8
             Err(e) => return json_err(500, &e.to_string()),
         };
         let result = if let Some(at) = req.schedule_at {
-            bridge.enqueue_op_at(&req.jid, crate::outbound::OutboundOpKind::Text, &payload, None, at).await
+            bridge
+                .enqueue_op_at(
+                    &req.jid,
+                    crate::outbound::OutboundOpKind::Text,
+                    &payload,
+                    None,
+                    at,
+                )
+                .await
         } else {
-            bridge.enqueue_op(&req.jid, crate::outbound::OutboundOpKind::Text, &payload, None).await
+            bridge
+                .enqueue_op(
+                    &req.jid,
+                    crate::outbound::OutboundOpKind::Text,
+                    &payload,
+                    None,
+                )
+                .await
         };
         match result {
             Ok(job_id) => {
@@ -538,7 +642,10 @@ struct ReplyReq {
 }
 
 async fn handle_reply(bridge: &WhatsAppBridge, body: &[u8]) -> Vec<u8> {
-    let req: ReplyReq = match parse_body(body) { Ok(r) => r, Err(e) => return e };
+    let req: ReplyReq = match parse_body(body) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
     let reply_sender = req
         .sender_jid
         .or(req.sender)
@@ -547,9 +654,15 @@ async fn handle_reply(bridge: &WhatsAppBridge, body: &[u8]) -> Vec<u8> {
         return json_err(400, "sender or sender_jid is required");
     };
     if req.jid.ends_with("@g.us") && !reply_sender.contains('@') {
-        return json_err(400, "sender_jid (full WhatsApp JID) is required for group replies");
+        return json_err(
+            400,
+            "sender_jid (full WhatsApp JID) is required for group replies",
+        );
     }
-    match bridge.send_reply_mentioned(&req.jid, &req.id, &reply_sender, &req.text, &req.mentions).await {
+    match bridge
+        .send_reply_mentioned(&req.jid, &req.id, &reply_sender, &req.text, &req.mentions)
+        .await
+    {
         Ok(id) => json_ok_id(&id),
         Err(e) => bridge_err(e),
     }
@@ -563,7 +676,10 @@ struct EditReq {
 }
 
 async fn handle_edit(bridge: &WhatsAppBridge, body: &[u8]) -> Vec<u8> {
-    let req: EditReq = match parse_body(body) { Ok(r) => r, Err(e) => return e };
+    let req: EditReq = match parse_body(body) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
     match bridge.edit_message(&req.jid, &req.id, &req.text).await {
         Ok(()) => json_ok_simple(),
         Err(e) => bridge_err(e),
@@ -603,38 +719,47 @@ fn resolve_group_reaction_target(
 }
 
 async fn handle_react(bridge: &WhatsAppBridge, body: &[u8]) -> Vec<u8> {
-    let req: ReactReq = match parse_body(body) { Ok(r) => r, Err(e) => return e };
+    let req: ReactReq = match parse_body(body) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
     if req.emoji.is_empty() {
         return json_err(400, "emoji must not be empty");
     }
-    let from_me = match resolve_group_reaction_target(&req.jid, req.from_me, req.sender_jid.as_deref()) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    match bridge.send_reaction(
-        &req.jid,
-        &req.id,
-        req.sender_jid.as_deref(),
-        &req.emoji,
-        from_me,
-    ).await {
+    let from_me =
+        match resolve_group_reaction_target(&req.jid, req.from_me, req.sender_jid.as_deref()) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+    match bridge
+        .send_reaction(
+            &req.jid,
+            &req.id,
+            req.sender_jid.as_deref(),
+            &req.emoji,
+            from_me,
+        )
+        .await
+    {
         Ok(()) => json_ok_simple(),
         Err(e) => bridge_err(e),
     }
 }
 
 async fn handle_unreact(bridge: &WhatsAppBridge, body: &[u8]) -> Vec<u8> {
-    let req: ReactionTargetReq = match parse_body(body) { Ok(r) => r, Err(e) => return e };
-    let from_me = match resolve_group_reaction_target(&req.jid, req.from_me, req.sender_jid.as_deref()) {
-        Ok(v) => v,
+    let req: ReactionTargetReq = match parse_body(body) {
+        Ok(r) => r,
         Err(e) => return e,
     };
-    match bridge.remove_reaction(
-        &req.jid,
-        &req.id,
-        req.sender_jid.as_deref(),
-        from_me,
-    ).await {
+    let from_me =
+        match resolve_group_reaction_target(&req.jid, req.from_me, req.sender_jid.as_deref()) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+    match bridge
+        .remove_reaction(&req.jid, &req.id, req.sender_jid.as_deref(), from_me)
+        .await
+    {
         Ok(()) => json_ok_simple(),
         Err(e) => bridge_err(e),
     }
@@ -647,7 +772,10 @@ struct RevokeReq {
 }
 
 async fn handle_revoke(bridge: &WhatsAppBridge, body: &[u8]) -> Vec<u8> {
-    let req: RevokeReq = match parse_body(body) { Ok(r) => r, Err(e) => return e };
+    let req: RevokeReq = match parse_body(body) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
     match bridge.revoke_message(&req.jid, &req.id).await {
         Ok(()) => json_ok_simple(),
         Err(e) => bridge_err(e),
@@ -657,9 +785,21 @@ async fn handle_revoke(bridge: &WhatsAppBridge, body: &[u8]) -> Vec<u8> {
 // --- Simple JID-only actions (typing, presence) ---
 
 enum JidAction {
-    StartTyping, StopTyping, StartRecording, StopRecording, SubscribePresence, GroupLeave,
-    PinChat, UnpinChat, MuteChat, UnmuteChat, ArchiveChat, UnarchiveChat,
-    MarkRead, MarkUnread, DeleteChat,
+    StartTyping,
+    StopTyping,
+    StartRecording,
+    StopRecording,
+    SubscribePresence,
+    GroupLeave,
+    PinChat,
+    UnpinChat,
+    MuteChat,
+    UnmuteChat,
+    ArchiveChat,
+    UnarchiveChat,
+    MarkRead,
+    MarkUnread,
+    DeleteChat,
 }
 
 #[derive(Deserialize)]
@@ -668,7 +808,10 @@ struct JidReq {
 }
 
 async fn handle_jid_action(bridge: &WhatsAppBridge, body: &[u8], action: JidAction) -> Vec<u8> {
-    let req: JidReq = match parse_body(body) { Ok(r) => r, Err(e) => return e };
+    let req: JidReq = match parse_body(body) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
     let result = match action {
         JidAction::StartTyping => bridge.start_typing(&req.jid).await,
         JidAction::StopTyping => bridge.stop_typing(&req.jid).await,
@@ -694,7 +837,11 @@ async fn handle_jid_action(bridge: &WhatsAppBridge, body: &[u8], action: JidActi
 
 // --- Message-level chat actions (star, delete-for-me) ---
 
-enum MessageAction { DeleteForMe, Star, Unstar }
+enum MessageAction {
+    DeleteForMe,
+    Star,
+    Unstar,
+}
 
 #[derive(Deserialize)]
 struct MessageActionReq {
@@ -704,13 +851,32 @@ struct MessageActionReq {
     from_me: Option<bool>,
 }
 
-async fn handle_message_action(bridge: &WhatsAppBridge, body: &[u8], action: MessageAction) -> Vec<u8> {
-    let req: MessageActionReq = match parse_body(body) { Ok(r) => r, Err(e) => return e };
+async fn handle_message_action(
+    bridge: &WhatsAppBridge,
+    body: &[u8],
+    action: MessageAction,
+) -> Vec<u8> {
+    let req: MessageActionReq = match parse_body(body) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
     let from_me = req.from_me.unwrap_or(true);
     let result = match action {
-        MessageAction::DeleteForMe => bridge.delete_message_for_me(&req.jid, &req.id, req.sender.as_deref(), from_me).await,
-        MessageAction::Star => bridge.star_message(&req.jid, &req.id, req.sender.as_deref(), from_me).await,
-        MessageAction::Unstar => bridge.unstar_message(&req.jid, &req.id, req.sender.as_deref(), from_me).await,
+        MessageAction::DeleteForMe => {
+            bridge
+                .delete_message_for_me(&req.jid, &req.id, req.sender.as_deref(), from_me)
+                .await
+        }
+        MessageAction::Star => {
+            bridge
+                .star_message(&req.jid, &req.id, req.sender.as_deref(), from_me)
+                .await
+        }
+        MessageAction::Unstar => {
+            bridge
+                .unstar_message(&req.jid, &req.id, req.sender.as_deref(), from_me)
+                .await
+        }
     };
     match result {
         Ok(()) => json_ok_simple(),
@@ -727,7 +893,10 @@ struct GroupCreateReq {
 }
 
 async fn handle_group_create(bridge: &WhatsAppBridge, body: &[u8]) -> Vec<u8> {
-    let req: GroupCreateReq = match parse_body(body) { Ok(r) => r, Err(e) => return e };
+    let req: GroupCreateReq = match parse_body(body) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
     let parts: Vec<&str> = req.participants.iter().map(|s| s.as_str()).collect();
     match bridge.create_group(&req.name, &parts).await {
         Ok(gid) => json_ok(json!({"group_jid": gid})),
@@ -742,7 +911,10 @@ struct GroupSubjectReq {
 }
 
 async fn handle_group_subject(bridge: &WhatsAppBridge, body: &[u8]) -> Vec<u8> {
-    let req: GroupSubjectReq = match parse_body(body) { Ok(r) => r, Err(e) => return e };
+    let req: GroupSubjectReq = match parse_body(body) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
     match bridge.set_group_subject(&req.jid, &req.subject).await {
         Ok(()) => json_ok_simple(),
         Err(e) => bridge_err(e),
@@ -756,8 +928,14 @@ struct GroupDescriptionReq {
 }
 
 async fn handle_group_description(bridge: &WhatsAppBridge, body: &[u8]) -> Vec<u8> {
-    let req: GroupDescriptionReq = match parse_body(body) { Ok(r) => r, Err(e) => return e };
-    match bridge.set_group_description(&req.jid, req.description.as_deref()).await {
+    let req: GroupDescriptionReq = match parse_body(body) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    match bridge
+        .set_group_description(&req.jid, req.description.as_deref())
+        .await
+    {
         Ok(()) => json_ok_simple(),
         Err(e) => bridge_err(e),
     }
@@ -774,7 +952,12 @@ async fn handle_group_invite_link(bridge: &WhatsAppBridge, req: &HttpRequest) ->
     }
 }
 
-enum ParticipantAction { Add, Remove, Promote, Demote }
+enum ParticipantAction {
+    Add,
+    Remove,
+    Promote,
+    Demote,
+}
 
 #[derive(Deserialize)]
 struct GroupParticipantsReq {
@@ -782,8 +965,15 @@ struct GroupParticipantsReq {
     participants: Vec<String>,
 }
 
-async fn handle_group_participants(bridge: &WhatsAppBridge, body: &[u8], action: ParticipantAction) -> Vec<u8> {
-    let req: GroupParticipantsReq = match parse_body(body) { Ok(r) => r, Err(e) => return e };
+async fn handle_group_participants(
+    bridge: &WhatsAppBridge,
+    body: &[u8],
+    action: ParticipantAction,
+) -> Vec<u8> {
+    let req: GroupParticipantsReq = match parse_body(body) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
     let parts: Vec<&str> = req.participants.iter().map(|s| s.as_str()).collect();
     match action {
         ParticipantAction::Add => match bridge.add_participants(&req.jid, &parts).await {
@@ -829,7 +1019,10 @@ async fn read_file_for_media(path: &str) -> Result<Vec<u8>, Vec<u8>> {
         .await
         .map_err(|e| json_err(400, &format!("cannot stat file {path}: {e}")))?;
     if !meta.is_file() {
-        return Err(json_err(400, &format!("path is not a regular file: {path}")));
+        return Err(json_err(
+            400,
+            &format!("path is not a regular file: {path}"),
+        ));
     }
     if meta.len() > MAX_MEDIA_READ_BYTES {
         return Err(json_err(
@@ -885,9 +1078,17 @@ fn mime_for_doc(path: &std::path::Path) -> &'static str {
 
 async fn handle_history(bridge: &WhatsAppBridge, req: &HttpRequest) -> Vec<u8> {
     let jid = req.query_get("jid");
-    let limit: i64 = req.query_get("limit").and_then(|v| v.parse().ok()).unwrap_or(50).max(1).min(200);
+    let limit: i64 = req
+        .query_get("limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(50)
+        .clamp(1, 200);
     let before: Option<i64> = req.query_get("before").and_then(|v| v.parse().ok());
-    match bridge.store().search_inbound(jid, None, limit, before).await {
+    match bridge
+        .store()
+        .search_inbound(jid, None, limit, before)
+        .await
+    {
         Ok(rows) => {
             let count = rows.len();
             json_ok(json!({"messages": rows, "count": count}))
@@ -902,8 +1103,16 @@ async fn handle_search(bridge: &WhatsAppBridge, req: &HttpRequest) -> Vec<u8> {
         _ => return json_err(400, "query parameter 'q' is required"),
     };
     let jid = req.query_get("jid");
-    let limit: i64 = req.query_get("limit").and_then(|v| v.parse().ok()).unwrap_or(20).max(1).min(200);
-    match bridge.store().search_inbound(jid, Some(q), limit, None).await {
+    let limit: i64 = req
+        .query_get("limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20)
+        .clamp(1, 200);
+    match bridge
+        .store()
+        .search_inbound(jid, Some(q), limit, None)
+        .await
+    {
         Ok(rows) => {
             let count = rows.len();
             json_ok(json!({"messages": rows, "count": count}))
@@ -912,10 +1121,26 @@ async fn handle_search(bridge: &WhatsAppBridge, req: &HttpRequest) -> Vec<u8> {
     }
 }
 
-enum MediaKind { Image, Video, Audio, Doc, Sticker, ViewOnceImage, ViewOnceVideo }
+enum MediaKind {
+    Image,
+    Video,
+    Audio,
+    Doc,
+    Sticker,
+    ViewOnceImage,
+    ViewOnceVideo,
+}
 
-async fn handle_media(bridge: &WhatsAppBridge, body: &[u8], is_loopback: bool, kind: MediaKind) -> Vec<u8> {
-    let req: MediaReq = match parse_body(body) { Ok(r) => r, Err(e) => return e };
+async fn handle_media(
+    bridge: &WhatsAppBridge,
+    body: &[u8],
+    is_loopback: bool,
+    kind: MediaKind,
+) -> Vec<u8> {
+    let req: MediaReq = match parse_body(body) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
 
     // Reject ambiguous requests with both path and base64 data
     if req.path.is_some() && req.data.is_some() {
@@ -934,17 +1159,33 @@ async fn handle_media(bridge: &WhatsAppBridge, body: &[u8], is_loopback: bool, k
             return json_err(400, "decoded data is empty (0 bytes)");
         }
         if bytes.len() as u64 > MAX_MEDIA_READ_BYTES {
-            return json_err(400, &format!("decoded data exceeds size limit ({} > {})", bytes.len(), MAX_MEDIA_READ_BYTES));
+            return json_err(
+                400,
+                &format!(
+                    "decoded data exceeds size limit ({} > {})",
+                    bytes.len(),
+                    MAX_MEDIA_READ_BYTES
+                ),
+            );
         }
-        let mime = req.mime.clone().unwrap_or_else(|| "application/octet-stream".to_string());
+        let mime = req
+            .mime
+            .clone()
+            .unwrap_or_else(|| "application/octet-stream".to_string());
         let fname = req.filename.clone().unwrap_or_else(|| "file".to_string());
         (bytes, mime, fname)
     } else if let Some(ref path_str) = req.path {
         // Path mode — loopback-only
         if !is_loopback {
-            return json_err(403, "local-path media uploads are disabled for non-loopback API binds");
+            return json_err(
+                403,
+                "local-path media uploads are disabled for non-loopback API binds",
+            );
         }
-        let bytes = match read_file_for_media(path_str).await { Ok(d) => d, Err(e) => return e };
+        let bytes = match read_file_for_media(path_str).await {
+            Ok(d) => d,
+            Err(e) => return e,
+        };
         let path = std::path::Path::new(path_str);
         let mime = req.mime.clone().unwrap_or_else(|| match kind {
             MediaKind::Image => mime_for_image(path).to_string(),
@@ -955,20 +1196,63 @@ async fn handle_media(bridge: &WhatsAppBridge, body: &[u8], is_loopback: bool, k
             MediaKind::ViewOnceImage => mime_for_image(path).to_string(),
             MediaKind::ViewOnceVideo => mime_for_video(path).to_string(),
         });
-        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
         (bytes, mime, fname)
     } else {
-        return json_err(400, "either 'path' (loopback) or 'data' (base64) is required");
+        return json_err(
+            400,
+            "either 'path' (loopback) or 'data' (base64) is required",
+        );
     };
 
     let result = match kind {
-        MediaKind::Image => bridge.send_image(&req.jid, data, &mime_str, req.caption.as_deref()).await,
-        MediaKind::Video => bridge.send_video(&req.jid, data, &mime_str, req.caption.as_deref()).await,
-        MediaKind::Audio => bridge.send_audio(&req.jid, data, &mime_str, None, req.voice_note.unwrap_or(true)).await,
-        MediaKind::Doc => bridge.send_document(&req.jid, data, &mime_str, &filename_str, req.caption.as_deref()).await,
+        MediaKind::Image => {
+            bridge
+                .send_image(&req.jid, data, &mime_str, req.caption.as_deref())
+                .await
+        }
+        MediaKind::Video => {
+            bridge
+                .send_video(&req.jid, data, &mime_str, req.caption.as_deref())
+                .await
+        }
+        MediaKind::Audio => {
+            bridge
+                .send_audio(
+                    &req.jid,
+                    data,
+                    &mime_str,
+                    None,
+                    req.voice_note.unwrap_or(true),
+                )
+                .await
+        }
+        MediaKind::Doc => {
+            bridge
+                .send_document(
+                    &req.jid,
+                    data,
+                    &mime_str,
+                    &filename_str,
+                    req.caption.as_deref(),
+                )
+                .await
+        }
         MediaKind::Sticker => bridge.send_sticker(&req.jid, data, &mime_str, false).await,
-        MediaKind::ViewOnceImage => bridge.send_view_once_image(&req.jid, data, &mime_str, req.caption.as_deref()).await,
-        MediaKind::ViewOnceVideo => bridge.send_view_once_video(&req.jid, data, &mime_str, req.caption.as_deref()).await,
+        MediaKind::ViewOnceImage => {
+            bridge
+                .send_view_once_image(&req.jid, data, &mime_str, req.caption.as_deref())
+                .await
+        }
+        MediaKind::ViewOnceVideo => {
+            bridge
+                .send_view_once_video(&req.jid, data, &mime_str, req.caption.as_deref())
+                .await
+        }
     };
     match result {
         Ok(()) => json_ok_simple(),
@@ -986,8 +1270,14 @@ struct LocationReq {
 }
 
 async fn handle_location(bridge: &WhatsAppBridge, body: &[u8]) -> Vec<u8> {
-    let req: LocationReq = match parse_body(body) { Ok(r) => r, Err(e) => return e };
-    match bridge.send_location(&req.jid, req.lat, req.lon, None, None).await {
+    let req: LocationReq = match parse_body(body) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    match bridge
+        .send_location(&req.jid, req.lat, req.lon, None, None)
+        .await
+    {
         Ok(()) => json_ok_simple(),
         Err(e) => bridge_err(e),
     }
@@ -1001,11 +1291,18 @@ struct ContactReq {
 }
 
 async fn handle_contact(bridge: &WhatsAppBridge, body: &[u8]) -> Vec<u8> {
-    let req: ContactReq = match parse_body(body) { Ok(r) => r, Err(e) => return e };
+    let req: ContactReq = match parse_body(body) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
     // Sanitize: vCard fields must not contain newlines or control characters
     // which could inject additional vCard properties or corrupt the structure.
     let safe_name = req.name.replace(['\n', '\r', '\0'], " ");
-    let safe_phone: String = req.phone.chars().filter(|c| c.is_ascii_digit() || *c == '+').collect();
+    let safe_phone: String = req
+        .phone
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '+')
+        .collect();
     if safe_phone.is_empty() {
         return json_err(400, "phone must contain at least one digit");
     }
@@ -1026,7 +1323,10 @@ struct ForwardReq {
 }
 
 async fn handle_forward(bridge: &WhatsAppBridge, body: &[u8]) -> Vec<u8> {
-    let req: ForwardReq = match parse_body(body) { Ok(r) => r, Err(e) => return e };
+    let req: ForwardReq = match parse_body(body) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
     match bridge.forward_message(&req.jid, &req.msg_id).await {
         Ok(id) => json_ok_id(&id),
         Err(e) => bridge_err(e),
@@ -1042,16 +1342,20 @@ struct PollReq {
 }
 
 async fn handle_poll(bridge: &WhatsAppBridge, body: &[u8]) -> Vec<u8> {
-    let req: PollReq = match parse_body(body) { Ok(r) => r, Err(e) => return e };
-    let (question, options) = match crate::bridge::normalize_poll_spec(
-        &req.question,
-        &req.options,
-        req.selectable_count,
-    ) {
-        Ok(spec) => spec,
-        Err(e) => return json_err(400, &e.to_string()),
+    let req: PollReq = match parse_body(body) {
+        Ok(r) => r,
+        Err(e) => return e,
     };
-    match bridge.send_poll(&req.jid, &question, &options, req.selectable_count).await {
+    let (question, options) =
+        match crate::bridge::normalize_poll_spec(&req.question, &req.options, req.selectable_count)
+        {
+            Ok(spec) => spec,
+            Err(e) => return json_err(400, &e.to_string()),
+        };
+    match bridge
+        .send_poll(&req.jid, &question, &options, req.selectable_count)
+        .await
+    {
         Ok(id) => json_ok_id(&id),
         Err(e) => bridge_err(e),
     }
@@ -1072,7 +1376,9 @@ struct StatusTextReq {
     privacy: Option<String>,
 }
 
-fn default_status_bg() -> u32 { 0xFF1E6E4F }
+fn default_status_bg() -> u32 {
+    0xFF1E6E4F
+}
 
 #[derive(Deserialize)]
 struct StatusMediaReq {
@@ -1092,18 +1398,33 @@ struct StatusRevokeReq {
 }
 
 async fn handle_status_text(bridge: &WhatsAppBridge, body: &[u8]) -> Vec<u8> {
-    let req: StatusTextReq = match parse_body(body) { Ok(r) => r, Err(e) => return e };
+    let req: StatusTextReq = match parse_body(body) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
     if req.recipients.is_empty() {
         return json_err(400, "recipients must not be empty");
     }
-    match bridge.send_status_text(&req.recipients, &req.text, req.background_argb, req.font, req.privacy).await {
+    match bridge
+        .send_status_text(
+            &req.recipients,
+            &req.text,
+            req.background_argb,
+            req.font,
+            req.privacy,
+        )
+        .await
+    {
         Ok(id) => json_response(200, &serde_json::json!({"ok": true, "id": id}).to_string()),
         Err(e) => bridge_err(e),
     }
 }
 
 async fn handle_status_image(bridge: &WhatsAppBridge, body: &[u8]) -> Vec<u8> {
-    let req: StatusMediaReq = match parse_body(body) { Ok(r) => r, Err(e) => return e };
+    let req: StatusMediaReq = match parse_body(body) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
     if req.recipients.is_empty() {
         return json_err(400, "recipients must not be empty");
     }
@@ -1112,14 +1433,26 @@ async fn handle_status_image(bridge: &WhatsAppBridge, body: &[u8]) -> Vec<u8> {
         Err(e) => return json_err(400, &format!("bad base64: {e}")),
     };
     let mime = req.mime.as_deref().unwrap_or("image/jpeg");
-    match bridge.send_status_image(&req.recipients, data, mime, req.caption.as_deref(), req.privacy).await {
+    match bridge
+        .send_status_image(
+            &req.recipients,
+            data,
+            mime,
+            req.caption.as_deref(),
+            req.privacy,
+        )
+        .await
+    {
         Ok(id) => json_response(200, &serde_json::json!({"ok": true, "id": id}).to_string()),
         Err(e) => bridge_err(e),
     }
 }
 
 async fn handle_status_video(bridge: &WhatsAppBridge, body: &[u8]) -> Vec<u8> {
-    let req: StatusMediaReq = match parse_body(body) { Ok(r) => r, Err(e) => return e };
+    let req: StatusMediaReq = match parse_body(body) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
     if req.recipients.is_empty() {
         return json_err(400, "recipients must not be empty");
     }
@@ -1129,18 +1462,34 @@ async fn handle_status_video(bridge: &WhatsAppBridge, body: &[u8]) -> Vec<u8> {
     };
     let mime = req.mime.as_deref().unwrap_or("video/mp4");
     let seconds = req.seconds.unwrap_or(0);
-    match bridge.send_status_video(&req.recipients, data, mime, req.caption.as_deref(), seconds, req.privacy).await {
+    match bridge
+        .send_status_video(
+            &req.recipients,
+            data,
+            mime,
+            req.caption.as_deref(),
+            seconds,
+            req.privacy,
+        )
+        .await
+    {
         Ok(id) => json_response(200, &serde_json::json!({"ok": true, "id": id}).to_string()),
         Err(e) => bridge_err(e),
     }
 }
 
 async fn handle_status_revoke(bridge: &WhatsAppBridge, body: &[u8]) -> Vec<u8> {
-    let req: StatusRevokeReq = match parse_body(body) { Ok(r) => r, Err(e) => return e };
+    let req: StatusRevokeReq = match parse_body(body) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
     if req.recipients.is_empty() {
         return json_err(400, "recipients must not be empty");
     }
-    match bridge.revoke_status(&req.recipients, &req.message_id, req.privacy).await {
+    match bridge
+        .revoke_status(&req.recipients, &req.message_id, req.privacy)
+        .await
+    {
         Ok(id) => json_response(200, &serde_json::json!({"ok": true, "id": id}).to_string()),
         Err(e) => bridge_err(e),
     }
@@ -1201,11 +1550,8 @@ async fn handle_sse(
                 SseFrame::Write(data) => (data, false),
                 SseFrame::CloseAfter(data) => (data, true),
             };
-            let write_result = tokio::time::timeout(
-                SSE_WRITE_TIMEOUT,
-                stream.write_all(data.as_bytes()),
-            )
-            .await;
+            let write_result =
+                tokio::time::timeout(SSE_WRITE_TIMEOUT, stream.write_all(data.as_bytes())).await;
             match write_result {
                 Ok(Ok(())) => {
                     if close_after_write {
@@ -1410,7 +1756,8 @@ pub async fn cli_stream_sse(port: u16) -> anyhow::Result<()> {
     let auth_header = configured_api_token()
         .map(|token| format!("Authorization: Bearer {token}\r\n"))
         .unwrap_or_default();
-    let mut stream = tokio::net::TcpStream::connect((&*host, port)).await
+    let mut stream = tokio::net::TcpStream::connect((&*host, port))
+        .await
         .map_err(|e| anyhow::anyhow!("cannot connect to whatsrust daemon on {host}:{port}: {e}"))?;
 
     let req = format!(
@@ -1443,7 +1790,8 @@ pub async fn cli_stream_sse(port: u16) -> anyhow::Result<()> {
 }
 
 fn parse_cli_response(raw: &[u8]) -> anyhow::Result<(u16, Vec<u8>)> {
-    let header_end = raw.windows(4)
+    let header_end = raw
+        .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| anyhow::anyhow!("invalid HTTP response"))?;
     let header_str = String::from_utf8_lossy(&raw[..header_end]);
@@ -1524,23 +1872,26 @@ mod tests {
     fn test_vcard_phone_sanitized() {
         // Only digits and + should survive
         let phone = "1-555-BAD\n999";
-        let safe: String = phone.chars().filter(|c| c.is_ascii_digit() || *c == '+').collect();
+        let safe: String = phone
+            .chars()
+            .filter(|c| c.is_ascii_digit() || *c == '+')
+            .collect();
         assert_eq!(safe, "1555999");
     }
 
     #[test]
     fn test_resolve_group_reaction_target_requires_explicit_group_metadata() {
-        assert!(resolve_group_reaction_target("120363000@g.us", None, Some("user@s.whatsapp.net")).is_err());
-        assert!(resolve_group_reaction_target("120363000@g.us", Some(false), None).is_err());
-        assert_eq!(
-            resolve_group_reaction_target(
-                "120363000@g.us",
-                Some(false),
-                Some("user@s.whatsapp.net"),
-            )
-            .unwrap(),
-            false
+        assert!(
+            resolve_group_reaction_target("120363000@g.us", None, Some("user@s.whatsapp.net"))
+                .is_err()
         );
+        assert!(resolve_group_reaction_target("120363000@g.us", Some(false), None).is_err());
+        assert!(!resolve_group_reaction_target(
+            "120363000@g.us",
+            Some(false),
+            Some("user@s.whatsapp.net"),
+        )
+        .unwrap());
     }
 
     #[test]
@@ -1575,6 +1926,7 @@ mod tests {
         assert!(frame.contains("event: inbound"));
         assert!(frame.contains("\"sender_raw\":\"15551234567@s.whatsapp.net\""));
         assert!(frame.contains("\"sequence\":7"));
-        assert!(frame.contains("\"content\":{\"type\":\"text\",\"body\":\"hello\",\"link_preview\":null}"));
+        assert!(frame
+            .contains("\"content\":{\"type\":\"text\",\"body\":\"hello\",\"link_preview\":null}"));
     }
 }

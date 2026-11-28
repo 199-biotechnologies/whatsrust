@@ -45,8 +45,7 @@ impl InstanceLock {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     if Instant::now() >= deadline {
-                        let owner =
-                            read_owner(&mut file).unwrap_or_else(|_| "unknown".to_string());
+                        let owner = read_owner(&mut file).unwrap_or_else(|_| "unknown".to_string());
                         bail!(
                             "another bridge instance is running (lock: {})\n  owner: {}",
                             lock_path.display(),
@@ -56,8 +55,7 @@ impl InstanceLock {
                     thread::sleep(Duration::from_millis(200));
                 }
                 Err(e) => {
-                    return Err(e)
-                        .with_context(|| format!("acquire lock {}", lock_path.display()));
+                    return Err(e).with_context(|| format!("acquire lock {}", lock_path.display()));
                 }
             }
         }

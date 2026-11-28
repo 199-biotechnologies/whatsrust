@@ -32,11 +32,21 @@ pub enum ReadReceiptCmd {
 impl std::fmt::Debug for ReadReceiptCmd {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Seen { chat_jid, message_id, .. } => {
-                f.debug_struct("Seen").field("chat", chat_jid).field("msg", message_id).finish()
-            }
+            Self::Seen {
+                chat_jid,
+                message_id,
+                ..
+            } => f
+                .debug_struct("Seen")
+                .field("chat", chat_jid)
+                .field("msg", message_id)
+                .finish(),
             Self::FlushChat { chat_jid, .. } => write!(f, "FlushChat({chat_jid})"),
-            Self::SetClient(c) => write!(f, "SetClient({})", if c.is_some() { "Some" } else { "None" }),
+            Self::SetClient(c) => write!(
+                f,
+                "SetClient({})",
+                if c.is_some() { "Some" } else { "None" }
+            ),
             Self::Stop => write!(f, "Stop"),
         }
     }
