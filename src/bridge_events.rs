@@ -99,7 +99,10 @@ impl std::fmt::Display for DeliveryStatus {
 }
 
 /// Create a new event bus (sender + initial receiver).
-pub fn new_event_bus() -> (broadcast::Sender<Arc<BridgeEvent>>, broadcast::Receiver<Arc<BridgeEvent>>) {
+pub fn new_event_bus() -> (
+    broadcast::Sender<Arc<BridgeEvent>>,
+    broadcast::Receiver<Arc<BridgeEvent>>,
+) {
     broadcast::channel(EVENT_BUS_CAPACITY)
 }
 

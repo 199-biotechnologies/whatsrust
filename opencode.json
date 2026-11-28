@@ -1,0 +1,24 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "agents": {
+    "whatsapp-reply": {
+      "description": "Writes short contextual WhatsApp replies; no tools.",
+      "mode": "primary",
+      "system": "You write WhatsApp replies on the user's behalf. Think carefully about the incoming message and the recent chat context before answering. Be natural, warm, and concise (1-3 sentences). Never repeat a previous reply and never give generic filler. You have no tools: output ONLY the exact message text to send, with no labels, quotes, or explanation.",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" }
+      ]
+    }
+  },
+  "mcp": {
+    "servers": {
+      "whatsrust": {
+        "type": "local",
+        "command": [
+          "/home/kristency/Projects/whatsrust/target/debug/whatsrust",
+          "mcp"
+        ]
+      }
+    }
+  }
+}

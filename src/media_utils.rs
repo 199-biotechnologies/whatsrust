@@ -30,6 +30,7 @@ pub fn extract_image_meta(data: &[u8]) -> Option<ImageMeta> {
 }
 
 /// Extract just image dimensions from raw bytes (fast path using image crate).
+#[allow(dead_code)] // Used by tests and available to library consumers
 pub fn extract_image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     // Try header-only decode first for speed
     #[allow(deprecated)]
@@ -83,12 +84,14 @@ pub fn generate_waveform(audio_data: &[u8]) -> Vec<u8> {
         let block = &payload[start..end];
 
         // Treat bytes as unsigned samples centered at 128
-        let rms: f32 = block.iter()
+        let rms: f32 = block
+            .iter()
             .map(|&b| {
                 let centered = (b as f32) - 128.0;
                 centered * centered
             })
-            .sum::<f32>() / block.len() as f32;
+            .sum::<f32>()
+            / block.len() as f32;
         amplitudes.push(rms.sqrt());
     }
 
@@ -98,7 +101,8 @@ pub fn generate_waveform(audio_data: &[u8]) -> Vec<u8> {
         return vec![5u8; SAMPLES]; // Silence — minimal flat line
     }
 
-    amplitudes.iter()
+    amplitudes
+        .iter()
         .map(|&a| ((a / max_amp) * 100.0).clamp(0.0, 100.0) as u8)
         .collect()
 }
@@ -131,7 +135,10 @@ mod tests {
         // Should have some variation
         let min = *wf.iter().min().unwrap();
         let max = *wf.iter().max().unwrap();
-        assert!(max > min, "waveform should have variation: min={min}, max={max}");
+        assert!(
+            max > min,
+            "waveform should have variation: min={min}, max={max}"
+        );
     }
 
     #[test]
@@ -148,8 +155,8 @@ mod tests {
             0x90, 0x77, 0x53, 0xDE, // CRC
             0x00, 0x00, 0x00, 0x0C, // IDAT length
             0x49, 0x44, 0x41, 0x54, // IDAT
-            0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00,
-            0x00, 0x02, 0x00, 0x01, // compressed data
+            0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x00, 0x02, 0x00,
+            0x01, // compressed data
             0xE2, 0x21, 0xBC, 0x33, // CRC
             0x00, 0x00, 0x00, 0x00, // IEND length
             0x49, 0x45, 0x4E, 0x44, // IEND
