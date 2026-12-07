@@ -1,0 +1,52 @@
+# whatsrust-pilot configuration. Copy to pilot.toml and edit.
+# Design: docs/plans/2026-12-07-whatsrust-pilot-design.md
+
+[pilot]
+whatsrust_url = "http://127.0.0.1:7270"     # whatsrust daemon API (WHATSRUST_PORT default)
+whatsrust_token_env = "WHATSRUST_API_TOKEN" # only needed if the daemon has an API token
+db = "pilot.db"                             # relative to this file
+bind = "127.0.0.1:7280"                     # web UI (phase 3); non-loopback needs ui_token_env
+# ui_token_env = "PILOT_UI_TOKEN"
+owner_jids = ["5500000000000@s.whatsapp.net"]  # your own JID(s); add your @lid too if you know it
+
+[ingest]
+backfill_days = 7          # history to import on first start
+stream_idle_secs = 90      # reconnect if the event stream is silent this long
+
+[llm]                      # used from phase 2
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+api_key_env = "GEMINI_API_KEY"
+model = "gemini-3.5-flash"
+max_daily_usd = 2.0
+
+# Who may send commands (/resume, /ask, /fix, ...). Everyone else is context only.
+[[senders]]
+jid = "5500000000000@s.whatsapp.net"
+name = "me"
+allow = ["resume", "digest", "draft", "ask", "fix", "tag", "jobs", "cancel"]
+
+# [[projects]]
+# id = "whatsrust"
+# name = "WhatsRust"
+# workdir = "C:/path/to/whatsrust"
+# brief = "PROJECT.md"            # optional context file inside workdir
+# chats = ["5500000000000@s.whatsapp.net"]
+# labels = ["Dev"]
+# keywords = ["whatsrust", "bridge"]
+# automation = 1                  # 0 store only, 1 summary+tag, 2 +drafts, 3 +read-only agent answers
+# agent = "claude"
+# pr = { enabled = true, base = "main" }
+
+# Native CLIs only, logged in once by you. The pilot never reuses their OAuth tokens.
+# [[agents]]
+# id = "claude"
+# kind = "claude"     # claude | codex | agy | generic
+#
+# [[agents]]
+# id = "codex"
+# kind = "codex"
+#
+# [[agents]]
+# id = "agy"
+# kind = "agy"
+# model = "gemini-3.5-flash"
