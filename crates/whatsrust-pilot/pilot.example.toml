@@ -5,7 +5,7 @@
 whatsrust_url = "http://127.0.0.1:7270"     # whatsrust daemon API (WHATSRUST_PORT default)
 whatsrust_token_env = "WHATSRUST_API_TOKEN" # only needed if the daemon has an API token
 db = "pilot.db"                             # relative to this file
-bind = "127.0.0.1:7280"                     # web UI (phase 3); non-loopback needs ui_token_env
+bind = "127.0.0.1:7280"                     # web UI: http://127.0.0.1:7280; non-loopback needs ui_token_env
 # ui_token_env = "PILOT_UI_TOKEN"
 owner_jids = ["5500000000000@s.whatsapp.net"]  # your own JID(s); add your @lid too if you know it
 

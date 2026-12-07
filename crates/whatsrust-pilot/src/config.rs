@@ -52,7 +52,7 @@ pub struct PilotSection {
     /// Pilot database path (relative paths resolve against the config file's folder).
     #[serde(default = "default_db")]
     pub db: PathBuf,
-    /// Address the web UI listens on (phase 3).
+    /// Address the web UI listens on.
     #[serde(default = "default_bind")]
     pub bind: String,
     /// Environment variable holding the web UI token; required when `bind` is not loopback.
@@ -515,7 +515,16 @@ impl Config {
     /// The LLM API key: the environment variable named by `llm.api_key_env`, else the same
     /// key in a `.env` file next to the config, else in the working directory.
     pub fn llm_api_key(&self) -> Option<String> {
-        let name = &self.llm.api_key_env;
+        self.env_value(&self.llm.api_key_env)
+    }
+
+    /// The web UI token (`pilot.ui_token_env`), from the environment or `.env`.
+    pub fn ui_token(&self) -> Option<String> {
+        self.env_value(self.pilot.ui_token_env.as_deref()?)
+    }
+
+    /// A variable from the environment, else from `.env` next to the config or in the cwd.
+    pub fn env_value(&self, name: &str) -> Option<String> {
         if let Some(v) = std::env::var(name).ok().filter(|v| !v.is_empty()) {
             return Some(v);
         }
@@ -574,6 +583,8 @@ pub struct ConfigHandle {
 struct HandleState {
     path: Option<PathBuf>,
     config: Arc<Config>,
+    /// Why the file on disk was rejected, while it stays invalid.
+    last_error: Option<String>,
     mtime: Option<SystemTime>,
     checked: Instant,
 }
@@ -596,6 +607,7 @@ impl ConfigHandle {
                 path,
                 config: Arc::new(config),
                 mtime,
+                last_error: None,
                 checked: Instant::now(),
             })),
         }
@@ -613,16 +625,33 @@ impl ConfigHandle {
                         Ok(cfg) => {
                             tracing::info!(path = %path.display(), "config reloaded");
                             st.config = Arc::new(cfg);
+                            st.last_error = None;
                         }
-                        Err(e) => tracing::warn!(
-                            error = %format!("{e:#}"),
-                            "config change ignored: the file is invalid; keeping the previous config"
-                        ),
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %format!("{e:#}"),
+                                "config change ignored: the file is invalid; keeping the previous config"
+                            );
+                            st.last_error = Some(format!("{e:#}"));
+                        }
                     }
                 }
             }
         }
         st.config.clone()
+    }
+}
+
+impl ConfigHandle {
+    /// The config file path, if this handle reloads from one.
+    pub fn path(&self) -> Option<PathBuf> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).path.clone()
+    }
+
+    /// The validation error of the file on disk, when an edit was rejected.
+    pub fn last_error(&self) -> Option<String> {
+        self.current();
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).last_error.clone()
     }
 }
 

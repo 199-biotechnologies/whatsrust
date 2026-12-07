@@ -1,0 +1,487 @@
+// whatsrust pilot web UI. No framework, no build step; served from the pilot binary.
+// All text from chats is inserted with textContent, never as HTML.
+"use strict";
+
+const INTENT_LABELS = {
+  needs_reply: "needs reply",
+  question_about_project: "question",
+  request_change: "change request",
+};
+
+const state = {
+  inbox: null,
+  route: { view: "inbox" },
+  chat: null,
+  collapsed: new Set(JSON.parse(localStorage.getItem("collapsed") || "[]")),
+};
+
+// ---- helpers ---------------------------------------------------------------------------
+
+function h(tag, attrs, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k === "class") el.className = v;
+    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of children.flat(Infinity)) {
+    if (c === null || c === undefined || c === false) continue;
+    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return el;
+}
+
+async function api(path, body) {
+  const opts = { credentials: "same-origin", headers: {} };
+  if (body !== undefined) {
+    opts.method = "POST";
+    opts.headers = { "Content-Type": "application/json", "X-Pilot": "1" };
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function fmtTime(ts) {
+  if (!ts) return "";
+  const d = new Date(ts * 1000);
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  return sameDay
+    ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+    : d.toLocaleDateString([], { day: "2-digit", month: "short" }) + " " +
+      d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+function chatName(c) {
+  return c.name || c.jid.split("@")[0];
+}
+
+function intentBadge(intent) {
+  if (!intent || intent === "none") return null;
+  return h("span", { class: `badge intent-${intent}` }, INTENT_LABELS[intent] || intent);
+}
+
+function needsAttention(c) {
+  return c.unread > 0 || (c.intent && c.intent !== "none");
+}
+
+function chatHref(jid) {
+  return "#/chat/" + encodeURIComponent(jid);
+}
+
+// ---- inbox -----------------------------------------------------------------------------
+
+async function loadInbox() {
+  try {
+    state.inbox = await api("/api/inbox");
+    renderInbox();
+  } catch (e) {
+    document.getElementById("inbox").replaceChildren(h("p", { class: "error pad" }, e.message));
+  }
+}
+
+function renderInbox() {
+  const box = document.getElementById("inbox");
+  if (!state.inbox) return;
+  const q = document.getElementById("search").value.trim().toLowerCase();
+  const only = document.getElementById("only-attention").checked;
+  const current = state.route.view === "chat" ? state.route.jid : null;
+
+  const groups = state.inbox.groups.map((g) => {
+    const key = g.project ? g.project.id : "__unassigned";
+    const chats = g.chats.filter((c) => {
+      if (only && !needsAttention(c)) return false;
+      if (!q) return true;
+      return [c.name, c.jid, c.summary].some((s) => s && s.toLowerCase().includes(q));
+    });
+    if (!chats.length && (q || only || !g.project)) {
+      if (!g.project && !q && !only) {
+        // keep an empty Unassigned header so it is clear nothing is waiting there
+      } else return null;
+    }
+    const collapsed = state.collapsed.has(key) && !q;
+    const unread = chats.reduce((n, c) => n + (c.unread || 0), 0);
+    const title = g.project ? g.project.name : "Unassigned";
+    const header = h(
+      "button",
+      {
+        class: "group-head" + (g.project ? "" : " unassigned"),
+        onclick: () => {
+          state.collapsed.has(key) ? state.collapsed.delete(key) : state.collapsed.add(key);
+          localStorage.setItem("collapsed", JSON.stringify([...state.collapsed]));
+          renderInbox();
+        },
+      },
+      h("span", { class: "caret" }, collapsed ? "▸" : "▾"),
+      h("span", { class: "group-title" }, title),
+      g.project && !g.project.configured ? h("span", { class: "muted small" }, " (not in config)") : null,
+      h("span", { class: "group-count" }, unread ? `${unread} new · ${chats.length}` : String(chats.length)),
+    );
+    const list = collapsed
+      ? null
+      : h(
+          "ul",
+          { class: "chat-list" },
+          chats.length
+            ? chats.map((c) => chatItem(c, c.jid === current))
+            : h("li", { class: "muted small pad" }, "No chats"),
+        );
+    return h("section", { class: "group" }, header, list);
+  });
+  const shown = groups.filter(Boolean);
+  box.replaceChildren(...(shown.length ? shown : [h("p", { class: "muted pad" }, "No chats match.")]));
+}
+
+function chatItem(c, active) {
+  return h(
+    "li",
+    {},
+    h(
+      "a",
+      { class: "chat-item" + (active ? " active" : "") + (c.unread ? " has-unread" : ""), href: chatHref(c.jid) },
+      h(
+        "div",
+        { class: "row" },
+        h("span", { class: "chat-name" }, c.is_group ? "👥 " : "", chatName(c)),
+        h("span", { class: "time" }, fmtTime(c.last_message_at)),
+      ),
+      h(
+        "div",
+        { class: "row" },
+        h("span", { class: "summary-line" }, c.summary || (c.triaged ? "" : "not summarized yet")),
+        h(
+          "span",
+          { class: "badges" },
+          !c.project_id && c.suggested ? h("span", { class: "badge suggest", title: "AI suggestion below the confidence threshold" }, `${c.suggested.id}?`) : null,
+          intentBadge(c.intent),
+          c.unread ? h("span", { class: "badge unread" }, String(c.unread)) : null,
+        ),
+      ),
+    ),
+  );
+}
+
+// ---- chat view -------------------------------------------------------------------------
+
+async function loadChat(jid, { keepScroll = false } = {}) {
+  const main = document.getElementById("main");
+  const scroller = main.querySelector(".messages");
+  const atBottom = scroller ? scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 40 : true;
+  try {
+    const data = await api("/api/chat?jid=" + encodeURIComponent(jid));
+    if (state.route.view !== "chat" || state.route.jid !== jid) return;
+    state.chat = data;
+    renderChat(data, keepScroll && !atBottom ? scroller.scrollTop : null);
+  } catch (e) {
+    main.replaceChildren(h("p", { class: "error pad" }, e.message));
+  }
+}
+
+function renderChat(data, scrollTop) {
+  const c = data.chat;
+  const main = document.getElementById("main");
+
+  const select = h(
+    "select",
+    { onchange: (e) => setProject(c.jid, e.target.value), "aria-label": "Project" },
+    h("option", { value: "" }, "Unassigned"),
+    data.projects.map((p) => h("option", { value: p.id, selected: p.id === c.project_id }, p.name)),
+    c.project_id && !data.projects.some((p) => p.id === c.project_id)
+      ? h("option", { value: c.project_id, selected: true }, `${c.project_id} (not in config)`)
+      : null,
+  );
+  const source = c.project_id
+    ? h("span", { class: "muted small" }, `${c.project_source || "?"}${data.project_confidence != null ? " · " + data.project_confidence.toFixed(2) : ""}`)
+    : c.suggested
+      ? h(
+          "button",
+          { class: "link small", title: "Accept the AI suggestion", onclick: () => setProject(c.jid, c.suggested.id) },
+          `suggested: ${c.suggested.id} (${(c.suggested.confidence || 0).toFixed(2)}) — accept`,
+        )
+      : null;
+
+  const triageBtn = h("button", { class: "btn", onclick: (e) => retriage(c.jid, e.target) }, "Re-triage");
+
+  const header = h(
+    "div",
+    { class: "chat-head" },
+    h("div", {}, h("h2", {}, chatName(c)), h("div", { class: "muted small" }, c.jid)),
+    h("div", { class: "chat-actions" }, select, source, triageBtn),
+  );
+
+  const msgs = h(
+    "div",
+    { class: "messages" },
+    data.messages.length === 100
+      ? h("button", { class: "link small older", onclick: () => loadOlder(c.jid) }, "Load older messages")
+      : null,
+    data.messages.map(messageEl),
+  );
+
+  const s = data.summary;
+  const side = h(
+    "div",
+    { class: "side" },
+    h("h3", {}, "Summary ", intentBadge(s ? s.intent : c.intent)),
+    s
+      ? [
+          h("p", { class: "summary" }, s.text),
+          s.open_items.length
+            ? [h("h3", {}, "Open items"), h("ul", { class: "open-items" }, s.open_items.map(openItem))]
+            : h("p", { class: "muted small" }, "No open items."),
+          h(
+            "p",
+            { class: "muted small" },
+            `v${s.versions} · ${s.full ? "full" : "incremental"} · up to ${fmtTime(s.last_message_ts)} · ${s.model}`,
+          ),
+        ]
+      : h("p", { class: "muted" }, "Not summarized yet. Use Re-triage to summarize now."),
+  );
+
+  main.replaceChildren(h("div", { class: "chat" }, header, h("div", { class: "chat-body" }, msgs, side)));
+  if (scrollTop === null || scrollTop === undefined) msgs.scrollTop = msgs.scrollHeight;
+  else msgs.scrollTop = scrollTop;
+}
+
+function messageEl(m) {
+  let text = m.text;
+  if (m.revoked) text = "deleted";
+  return h(
+    "div",
+    { class: "msg" + (m.from_me ? " me" : "") + (m.revoked ? " revoked" : "") },
+    h("div", { class: "msg-meta" }, h("span", { class: "sender" }, m.sender), h("span", { class: "time" }, fmtTime(m.ts))),
+    h("div", { class: "msg-text" }, text || `[${m.kind}]`),
+    m.edited && !m.revoked ? h("div", { class: "muted small" }, "edited") : null,
+  );
+}
+
+function openItem(i) {
+  const who = i.who === "me" ? "me" : i.who === "them" ? "them" : null;
+  return h(
+    "li",
+    {},
+    h("span", { class: `badge kind-${i.kind}` }, i.kind),
+    who ? h("span", { class: "muted small" }, ` ${who} · `) : " ",
+    i.text,
+  );
+}
+
+async function loadOlder(jid) {
+  const first = state.chat && state.chat.messages[0];
+  if (!first) return;
+  const data = await api(`/api/chat?jid=${encodeURIComponent(jid)}&before=${first.ts}`);
+  const box = document.querySelector(".messages");
+  const prevHeight = box.scrollHeight;
+  const older = box.querySelector(".older");
+  if (older) older.remove();
+  state.chat.messages = data.messages.concat(state.chat.messages);
+  box.prepend(
+    data.messages.length === 100
+      ? h("button", { class: "link small older", onclick: () => loadOlder(jid) }, "Load older messages")
+      : "",
+    ...data.messages.map(messageEl),
+  );
+  box.scrollTop = box.scrollHeight - prevHeight;
+}
+
+async function setProject(jid, project) {
+  try {
+    await api("/api/chat/project", { jid, project: project || null });
+    await Promise.all([loadChat(jid, { keepScroll: true }), loadInbox()]);
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
+async function retriage(jid, btn) {
+  btn.disabled = true;
+  btn.textContent = "Triaging…";
+  try {
+    const r = await api("/api/chat/triage", { jid });
+    if (r.skipped) alert("Skipped: " + r.skipped);
+  } catch (e) {
+    alert("Triage failed: " + e.message);
+  } finally {
+    await Promise.all([loadChat(jid, { keepScroll: true }), loadInbox()]);
+  }
+}
+
+// ---- settings and usage ----------------------------------------------------------------
+
+function kv(rows) {
+  return h(
+    "table",
+    { class: "kv" },
+    rows.filter(Boolean).map(([k, v]) => h("tr", {}, h("th", {}, k), h("td", {}, v === null || v === undefined ? "—" : String(v)))),
+  );
+}
+
+async function renderSettings() {
+  const main = document.getElementById("main");
+  try {
+    const s = await api("/api/settings");
+    main.replaceChildren(
+      h(
+        "div",
+        { class: "page" },
+        h("h2", {}, "Settings"),
+        h("p", { class: "muted" }, "Read-only view of ", h("code", {}, s.config_path || "pilot.toml"),
+          ". Edit the file; changes apply within seconds."),
+        s.config_error
+          ? h("div", { class: "error-box" }, h("strong", {}, "The file on disk is invalid; the previous config is still in use:"), h("pre", {}, s.config_error))
+          : null,
+        h("h3", {}, "Projects"),
+        s.projects.length
+          ? h(
+              "table",
+              { class: "grid" },
+              h("tr", {}, ["Project", "Automation", "Chats", "Labels", "Keywords", "Agent"].map((t) => h("th", {}, t))),
+              s.projects.map((p) =>
+                h(
+                  "tr",
+                  {},
+                  h("td", {}, h("strong", {}, p.name), h("div", { class: "muted small" }, p.id), p.description ? h("div", { class: "small" }, p.description) : null),
+                  h("td", {}, String(p.automation)),
+                  h("td", { class: "small" }, p.chats.join(", ") || "—"),
+                  h("td", { class: "small" }, p.labels.join(", ") || "—"),
+                  h("td", { class: "small" }, p.keywords.join(", ") || "—"),
+                  h("td", { class: "small" }, p.agent || "—", p.pr ? " · PRs" : ""),
+                ),
+              ),
+            )
+          : h("p", { class: "muted" }, "No projects configured: every chat stays Unassigned."),
+        h("h3", {}, "Triage"),
+        kv([
+          ["Enabled", s.triage.enabled],
+          ["Debounce", `${s.triage.debounce_secs}s`],
+          ["Confidence threshold", s.triage.confidence_threshold],
+          ["Max age", `${s.triage.max_age_hours}h`],
+          ["Context messages", s.triage.context_messages],
+          ["Full re-summary every", `${s.triage.full_resummary_every} messages`],
+          ["Groups", s.triage.include_groups],
+          ["Classify unassigned", s.triage.classify_unassigned],
+        ]),
+        h("h3", {}, "LLM"),
+        kv([
+          ["Endpoint", s.llm.base_url],
+          ["Model", s.llm.model],
+          ["API key", `${s.llm.api_key_env}: ${s.llm.key_found ? "found" : "NOT FOUND"}`],
+          ["Reasoning effort", s.llm.reasoning_effort],
+          ["Daily token cap", s.llm.max_daily_tokens.toLocaleString()],
+          ["Daily USD cap", s.llm.priced ? `$${s.llm.max_daily_usd}` : "off (no prices configured)"],
+          ["Timeout", `${s.llm.timeout_secs}s`],
+        ]),
+        h("h3", {}, "Senders allowed to send commands"),
+        s.senders.length
+          ? h("ul", {}, s.senders.map((x) => h("li", {}, `${x.name || x.jid} (${x.jid}): ${x.allow.join(", ")}`)))
+          : h("p", { class: "muted" }, "None."),
+        h("h3", {}, "Agents"),
+        s.agents.length
+          ? h("ul", {}, s.agents.map((a) => h("li", {}, `${a.id}: ${a.kind}${a.model ? " · " + a.model : ""}`)))
+          : h("p", { class: "muted" }, "None."),
+        h("h3", {}, "Service"),
+        kv([
+          ["Daemon", s.pilot.whatsrust_url],
+          ["UI bind", s.pilot.bind],
+          ["UI token", s.pilot.ui_token ? "required" : "off (loopback only)"],
+          ["Database", s.pilot.db],
+          ["Owner JIDs", s.pilot.owner_jids.join(", ")],
+          ["History window", `${s.ingest.backfill_days} days`],
+        ]),
+      ),
+    );
+  } catch (e) {
+    main.replaceChildren(h("p", { class: "error pad" }, e.message));
+  }
+}
+
+async function renderUsage() {
+  const main = document.getElementById("main");
+  try {
+    const u = await api("/api/usage");
+    const used = u.today.prompt_tokens + u.today.completion_tokens;
+    const pct = Math.min(100, (used / u.max_daily_tokens) * 100);
+    main.replaceChildren(
+      h(
+        "div",
+        { class: "page" },
+        h("h2", {}, "LLM usage"),
+        h("p", {}, `Today (UTC): ${used.toLocaleString()} of ${u.max_daily_tokens.toLocaleString()} tokens`,
+          u.priced ? ` · $${u.today.usd.toFixed(4)} of $${u.max_daily_usd}` : ""),
+        h("div", { class: "meter", role: "progressbar", "aria-valuenow": pct.toFixed(0), "aria-valuemin": "0", "aria-valuemax": "100" },
+          h("div", { class: "meter-fill" + (pct >= 90 ? " hot" : ""), style: null })),
+        u.priced ? null : h("p", { class: "muted small" }, "Set llm.price_in_per_mtok and price_out_per_mtok to track cost in USD."),
+        h(
+          "table",
+          { class: "grid" },
+          h("tr", {}, ["Day", "Calls", "Prompt", "Completion", "USD"].map((t) => h("th", {}, t))),
+          u.days.map((d) =>
+            h("tr", {}, h("td", {}, d.day), h("td", { class: "num" }, d.calls), h("td", { class: "num" }, d.prompt_tokens.toLocaleString()),
+              h("td", { class: "num" }, d.completion_tokens.toLocaleString()), h("td", { class: "num" }, d.usd.toFixed(4))),
+          ),
+        ),
+      ),
+    );
+    // CSP forbids inline styles in markup; set the width through the CSSOM instead.
+    main.querySelector(".meter-fill").style.width = pct + "%";
+  } catch (e) {
+    main.replaceChildren(h("p", { class: "error pad" }, e.message));
+  }
+}
+
+// ---- routing and live updates ----------------------------------------------------------
+
+function parseRoute() {
+  const hash = location.hash.replace(/^#\/?/, "");
+  if (hash.startsWith("chat/")) return { view: "chat", jid: decodeURIComponent(hash.slice(5)) };
+  if (hash === "settings") return { view: "settings" };
+  if (hash === "usage") return { view: "usage" };
+  return { view: "inbox" };
+}
+
+function route() {
+  state.route = parseRoute();
+  document.body.dataset.view = state.route.view;
+  for (const a of document.querySelectorAll("[data-nav]")) {
+    a.classList.toggle("active", a.dataset.nav === state.route.view || (a.dataset.nav === "inbox" && state.route.view === "chat"));
+  }
+  const main = document.getElementById("main");
+  if (state.route.view === "chat") {
+    main.replaceChildren(h("p", { class: "muted pad" }, "Loading…"));
+    loadChat(state.route.jid);
+  } else if (state.route.view === "settings") renderSettings();
+  else if (state.route.view === "usage") renderUsage();
+  else main.replaceChildren(h("p", { class: "muted pad" }, "Pick a chat."));
+  renderInbox();
+}
+
+let refreshTimer = null;
+function onChanged() {
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(() => {
+    loadInbox();
+    if (state.route.view === "chat") loadChat(state.route.jid, { keepScroll: true });
+    if (state.route.view === "usage") renderUsage();
+  }, 400);
+}
+
+function connectEvents() {
+  const live = document.getElementById("live");
+  const es = new EventSource("/api/events");
+  es.addEventListener("open", () => live.classList.add("on"));
+  es.addEventListener("error", () => live.classList.remove("on"));
+  es.addEventListener("changed", onChanged);
+}
+
+window.addEventListener("hashchange", route);
+document.addEventListener("DOMContentLoaded", () => {
+  document.getElementById("search").addEventListener("input", renderInbox);
+  document.getElementById("only-attention").addEventListener("change", renderInbox);
+  route();
+  loadInbox();
+  connectEvents();
+});

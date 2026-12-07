@@ -2,7 +2,7 @@
 //!
 //! Design: `docs/plans/2026-12-07-whatsrust-pilot-design.md`. Mirrors the conversation
 //! history into `pilot.db` and triages chats (project, summary, intent) with an
-//! OpenAI-compatible LLM. The web UI and agent jobs come in later phases.
+//! OpenAI-compatible LLM. Serves the web UI on `pilot.bind`. Agent jobs come in later phases.
 
 mod config;
 mod db;
@@ -10,6 +10,7 @@ mod http;
 mod ingest;
 mod llm;
 mod triage;
+mod web;
 
 use std::path::PathBuf;
 
@@ -30,7 +31,9 @@ USAGE:
     whatsrust-pilot [--config <path>] <command>
 
 COMMANDS:
-    run                   Backfill, follow the daemon's event stream and triage chats (default)
+    run                   Backfill, follow the daemon's event stream, triage chats and serve
+                          the web UI on pilot.bind (default)
+    ui                    Serve only the web UI (no ingest or triage)
     backfill              Backfill history once and exit
     chats [N]             List the N most recently active chats (default 20)
     messages <jid> [N]    Show the last N messages of a chat (default 20)
@@ -262,8 +265,15 @@ fn real_main() -> Result<()> {
                     "no LLM API key found; triage will only apply project rules"
                 );
             }
+            web::Web::new(handle.clone())?.spawn()?;
             let mut ingest = Ingest::new(handle.clone(), open_db()?)?.with_notify(tx);
             ingest.run()
+        }
+        "ui" => {
+            web::Web::new(handle.clone())?.spawn()?;
+            loop {
+                std::thread::park();
+            }
         }
         other => bail!("unknown command {other:?}\n\n{USAGE}"),
     }

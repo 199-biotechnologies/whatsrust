@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS messages (
@@ -47,6 +47,12 @@ CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+";
+
+const SCHEMA_V3: &str = "
+ALTER TABLE chats ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0;  -- newest message ts the owner viewed in the UI
+-- Chats that existed before the UI start as read.
+UPDATE chats SET last_seen_at = last_message_at;
 ";
 
 const SCHEMA_V2: &str = "
@@ -158,6 +164,9 @@ impl Db {
         }
         if version < 2 {
             conn.execute_batch(&format!("BEGIN; {SCHEMA_V2} PRAGMA user_version = 2; COMMIT;"))?;
+        }
+        if version < 3 {
+            conn.execute_batch(&format!("BEGIN; {SCHEMA_V3} PRAGMA user_version = 3; COMMIT;"))?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Self { conn })
@@ -506,6 +515,57 @@ impl Db {
         Ok(self.conn.last_insert_rowid())
     }
 
+    // ---- web UI ------------------------------------------------------------------------
+
+    /// Messages from others newer than what the owner last viewed.
+    pub fn unread_count(&self, chat_jid: &str, last_seen_at: i64) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE chat_jid = ?1 AND timestamp > ?2 AND from_me = 0",
+            params![chat_jid, last_seen_at],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Record that the owner viewed a chat up to `ts`.
+    pub fn mark_seen(&mut self, chat_jid: &str, ts: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE chats SET last_seen_at = ?2 WHERE chat_jid = ?1 AND last_seen_at < ?2",
+            params![chat_jid, ts],
+        )?;
+        Ok(())
+    }
+
+    /// Up to `limit` messages older than `before` (all when `None`), oldest first, with
+    /// `edited` and `revoked` flags.
+    pub fn messages_page(
+        &self,
+        chat_jid: &str,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<(Message, bool, bool)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM (
+                 SELECT message_id, chat_jid, sender_jid, sender_name, from_me, kind, text, media_path,
+                        timestamp, edited, revoked, rowid
+                 FROM messages WHERE chat_jid = ?1 AND timestamp < ?2
+                 ORDER BY timestamp DESC, rowid DESC LIMIT ?3
+             ) ORDER BY timestamp ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![chat_jid, before.unwrap_or(i64::MAX), limit as i64], |r| {
+            Ok((message_row(r)?, r.get(9)?, r.get(10)?))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn summary_count(&self, chat_jid: &str) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT COUNT(*) FROM summaries WHERE chat_jid = ?1", params![chat_jid], |r| r.get(0))?)
+    }
+
+    /// Changes whenever another connection commits (SQLite `PRAGMA data_version`).
+    pub fn data_version(&self) -> Result<i64> {
+        Ok(self.conn.query_row("PRAGMA data_version", [], |r| r.get(0))?)
+    }
+
     // ---- LLM usage ----------------------------------------------------------------------
 
     pub fn record_usage(&mut self, day: &str, prompt_tokens: u64, completion_tokens: u64, usd: f64) -> Result<()> {
@@ -649,10 +709,12 @@ pub struct ChatRow {
     pub intent: Option<String>,
     pub last_triaged_at: Option<i64>,
     pub last_triaged_ts: Option<i64>,
+    /// Newest message timestamp the owner has viewed in the UI.
+    pub last_seen_at: i64,
 }
 
 const CHAT_COLUMNS: &str = "chat_jid, name, is_group, last_message_at, project_id, project_source,
-    project_confidence, suggested_project_id, suggested_confidence, intent, last_triaged_at, last_triaged_ts";
+    project_confidence, suggested_project_id, suggested_confidence, intent, last_triaged_at, last_triaged_ts, last_seen_at";
 
 fn chat_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChatRow> {
     Ok(ChatRow {
@@ -668,6 +730,7 @@ fn chat_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChatRow> {
         intent: r.get(9)?,
         last_triaged_at: r.get(10)?,
         last_triaged_ts: r.get(11)?,
+        last_seen_at: r.get(12)?,
     })
 }
 
