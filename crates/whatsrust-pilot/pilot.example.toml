@@ -10,8 +10,9 @@ bind = "127.0.0.1:7280"                     # web UI (phase 3); non-loopback nee
 owner_jids = ["5500000000000@s.whatsapp.net"]  # your own JID(s); add your @lid too if you know it
 
 [ingest]
-backfill_days = 7          # history to import on first start
+backfill_days = 7          # history window imported and kept in sync
 stream_idle_secs = 90      # reconnect if the event stream is silent this long
+resync_secs = 300          # re-read history this often while streaming (catches history sync)
 
 [llm]                      # used from phase 2
 base_url = "https://generativelanguage.googleapis.com/v1beta/openai"

@@ -1,12 +1,12 @@
 //! Keep `pilot.db` in step with the whatsrust daemon.
 //!
 //! - **Live:** `/api/events` (SSE) `inbound` events become messages, edits and revokes.
-//! - **Backfill:** on start and after every reconnect, page backwards through `/api/history`
-//!   until reaching what is already stored (or `backfill_days` on an empty database), so gaps
-//!   while the stream was down are filled.
+//! - **Backfill:** on start, after every reconnect and every `resync_secs`, page back through `/api/history`
+//!   over the last `backfill_days` and store what is missing: gaps while the stream was down and
+//!   history the bridge adds without a live event (WhatsApp history sync).
 //! - **Names:** DM names come from push names on live events; group names from `/api/groups`.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -19,8 +19,6 @@ use crate::http::{DaemonClient, SseEvent};
 
 const HISTORY_PAGE: usize = 200;
 const MAX_BACKFILL_PAGES: usize = 1000;
-/// Re-read this many seconds before the newest stored message, to catch late arrivals.
-const BACKFILL_OVERLAP_SECS: i64 = 600;
 
 /// What one inbound event means for the store.
 #[derive(Debug, Clone, PartialEq)]
@@ -194,12 +192,14 @@ impl Ingest {
         }
     }
 
-    /// Page backwards through `/api/history` until reaching stored data. Returns rows stored.
+    /// Page backwards through `/api/history` over the whole `backfill_days` window and store
+    /// anything missing. Returns rows stored.
+    ///
+    /// The window is re-read every time (inserts are idempotent) because WhatsApp history sync
+    /// can add *older* messages to the bridge after newer live ones were already stored, so
+    /// "newest stored message" is not a safe stopping point.
     pub fn backfill(&mut self) -> Result<usize> {
-        let floor = match self.db.newest_timestamp()? {
-            Some(ts) => ts - BACKFILL_OVERLAP_SECS,
-            None => now_secs() - i64::from(self.cfg.ingest.backfill_days) * 86_400,
-        };
+        let floor = now_secs() - i64::from(self.cfg.ingest.backfill_days) * 86_400;
         let mut before: Option<i64> = None;
         let mut stored = 0usize;
         for _ in 0..MAX_BACKFILL_PAGES {
@@ -262,11 +262,26 @@ impl Ingest {
 
             let client = self.client.clone();
             let mut received = 0usize;
+            let resync_every = Duration::from_secs(self.cfg.ingest.resync_secs.max(60));
+            let mut last_sync = Instant::now();
             info!(url = %self.cfg.pilot.whatsrust_url, "following daemon event stream");
             let result = client.stream_events(idle, |ev| {
                 received += 1;
                 if let Err(e) = self.handle_event(&ev) {
                     warn!(error = %format!("{e:#}"), event = %ev.event, "failed to apply event");
+                }
+                // Heartbeats arrive every 30s, so this runs on schedule even in quiet periods.
+                // It picks up history the bridge stores without announcing (history sync).
+                if last_sync.elapsed() >= resync_every {
+                    last_sync = Instant::now();
+                    match self.backfill() {
+                        Ok(0) => debug!("periodic resync: nothing new"),
+                        Ok(n) => info!(stored = n, "periodic resync stored history"),
+                        Err(e) => warn!(error = %format!("{e:#}"), "periodic resync failed"),
+                    }
+                    if let Err(e) = self.refresh_group_names() {
+                        debug!(error = %format!("{e:#}"), "could not refresh group names");
+                    }
                 }
             });
             if received > 0 {

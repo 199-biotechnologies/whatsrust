@@ -187,6 +187,7 @@ impl Db {
     }
 
     /// Newest message timestamp stored, if any.
+    #[cfg(test)]
     pub fn newest_timestamp(&self) -> Result<Option<i64>> {
         Ok(self.conn.query_row("SELECT MAX(timestamp) FROM messages", [], |r| r.get(0))?)
     }

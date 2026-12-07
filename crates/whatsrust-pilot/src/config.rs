@@ -63,6 +63,9 @@ pub struct IngestSection {
     /// Seconds without any SSE data (heartbeats included) before reconnecting.
     #[serde(default = "default_stream_idle_secs")]
     pub stream_idle_secs: u64,
+    /// How often to re-read history while streaming, to catch WhatsApp history sync.
+    #[serde(default = "default_resync_secs")]
+    pub resync_secs: u64,
 }
 
 impl Default for IngestSection {
@@ -70,6 +73,7 @@ impl Default for IngestSection {
         Self {
             backfill_days: default_backfill_days(),
             stream_idle_secs: default_stream_idle_secs(),
+            resync_secs: default_resync_secs(),
         }
     }
 }
@@ -180,6 +184,9 @@ fn default_bind() -> String {
 }
 fn default_backfill_days() -> u32 {
     7
+}
+fn default_resync_secs() -> u64 {
+    300
 }
 fn default_stream_idle_secs() -> u64 {
     90

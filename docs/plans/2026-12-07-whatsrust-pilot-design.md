@@ -74,8 +74,9 @@ ui_token_env = "PILOT_UI_TOKEN"             # required when bind is not loopback
 owner_jids = ["5577991229001@s.whatsapp.net"]  # phone JID, plus your @lid if known
 
 [ingest]
-backfill_days = 7                           # history imported on first start
+backfill_days = 7                           # history window imported and kept in sync
 stream_idle_secs = 90                       # reconnect when the SSE stream is silent this long
+resync_secs = 300                           # re-read history while streaming (WhatsApp history sync)
 
 [llm]
 base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
