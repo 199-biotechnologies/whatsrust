@@ -804,7 +804,6 @@ pub struct WhatsAppBridge {
     /// Cached group metadata (TTL-based, invalidated on group mutation).
     group_cache: GroupCacheHandle,
     transcription_queue: Arc<crate::transcribe::TranscriptionQueue>,
-    triage_engine: Arc<crate::triage::TriageEngine>,
 }
 
 impl WhatsAppBridge {
@@ -843,11 +842,6 @@ impl WhatsAppBridge {
         let st = store.clone();
         let gc = group_cache.clone();
         let transcription_queue = Arc::new(crate::transcribe::TranscriptionQueue::new());
-        let triage_engine = crate::triage::TriageEngine::start(
-            store.clone(),
-            event_tx.clone(),
-            transcription_queue.clone(),
-        );
         tokio::spawn(async move {
             if let Err(e) =
                 run_bridge(config, inbound_tx, state_tx, qr_tx, cancel_clone, ch, rr, mc, met, sp, sub_pres, on, et, st, gc).await
@@ -871,7 +865,6 @@ impl WhatsAppBridge {
             event_tx,
             group_cache,
             transcription_queue,
-            triage_engine,
         }
     }
 
@@ -1252,8 +1245,42 @@ impl WhatsAppBridge {
         &self.transcription_queue
     }
 
-    pub fn triage_engine(&self) -> &Arc<crate::triage::TriageEngine> {
-        &self.triage_engine
+    /// Assign or remove a locally defined label on a chat and broadcast a `LabelUpdate`.
+    ///
+    /// `tag` is either an existing label id (`tag:<name>` or a numeric WhatsApp label id)
+    /// or a free-form name, which becomes the local label id `tag:<lowercased name>`.
+    /// Local labels live only in this bridge's database; they are not synced to WhatsApp.
+    pub async fn assign_local_label(
+        &self,
+        chat_jid: &str,
+        tag: &str,
+        color: Option<i32>,
+        labeled: bool,
+    ) -> Result<Vec<crate::storage::LabelRow>> {
+        let label_id = if tag.starts_with("tag:") || tag.chars().all(|c| c.is_ascii_digit()) {
+            tag.to_string()
+        } else {
+            format!("tag:{}", tag.to_lowercase())
+        };
+        let label_row = if labeled {
+            Some(
+                self.store
+                    .upsert_label(&label_id, tag, color.unwrap_or(1), "local")
+                    .await?,
+            )
+        } else {
+            None
+        };
+        self.store.set_chat_label(chat_jid, &label_id, labeled).await?;
+        let _ = self.event_tx.send(Arc::new(crate::bridge_events::BridgeEvent::LabelUpdate(
+            crate::bridge_events::LabelUpdateEvent {
+                label_id,
+                chat_jid: Some(chat_jid.to_string()),
+                labeled: Some(labeled),
+                label: label_row,
+            },
+        )));
+        Ok(self.store.get_chat_labels(chat_jid).await?)
     }
 
     /// Download media bytes and suggested filename for a cached message.
@@ -2504,8 +2531,16 @@ async fn handle_event(
             // Normalize DM chat JID: resolve @lid → @s.whatsapp.net so downstream
             // consumers (e.g. Habb) see a consistent identity for each contact.
             // Groups are never LID-based so only DMs need resolution.
+            // When `is_from_me` is true and a recipient is present, use `recipient_alt`
+            // (not `sender_alt`, which is our own phone number) so we don't overwrite
+            // the target chat JID with our own JID.
             let chat_jid_raw = info.source.chat.to_string();
-            let chat_jid = resolve_chat_jid(&chat_jid_raw, sender_alt, store).await;
+            let chat_alt = if info.source.is_from_me && info.source.recipient.is_some() {
+                info.source.recipient_alt.as_ref()
+            } else {
+                sender_alt
+            };
+            let chat_jid = resolve_chat_jid(&chat_jid_raw, chat_alt, store).await;
 
             // Allowlist filter: skip messages from numbers not on the list.
             // Check both the resolved sender AND the resolved chat JID phone,
@@ -2634,6 +2669,8 @@ async fn handle_event(
                     dedup.mark_done(&info.id);
                     debug!(
                         message_kind = message_kind(&msg),
+                        protocol_type = ?msg.protocol_message.as_ref().and_then(|p| p.r#type),
+                        secret_enc_type = ?msg.secret_encrypted_message.as_ref().and_then(|s| s.secret_enc_type),
                         chat = %info.source.chat,
                         sender = %sender,
                         "unhandled inbound message type"
@@ -2893,8 +2930,77 @@ async fn handle_event(
         }
         Event::JoinedGroup(lazy) => {
             if let Some(conv) = lazy.get() {
-                info!(group = %conv.id, "joined new group");
-                group_cache.lock().invalidate(&conv.id);
+                if conv.id.ends_with("@g.us") {
+                    info!(group = %conv.id, "joined new group");
+                    group_cache.lock().invalidate(&conv.id);
+                }
+                if !should_ignore_jid(&conv.id) {
+                    let st = store.clone();
+                    let lazy_clone = lazy.clone();
+                    // Our own phone number (bare user part, the same form `resolve_sender` gives
+                    // live messages). Falls back to our LID when the PN is not known yet.
+                    let own_sender = match client.get_pn().await {
+                        Some(pn) => Some(pn.user.clone()),
+                        None => client.get_lid().await.map(|lid| lid.user.clone()),
+                    };
+                    tokio::spawn(async move {
+                        if let Some(full_conv) = lazy_clone.get_with_messages() {
+                            let chat_jid = resolve_chat_jid(&full_conv.id, None, &st).await;
+                            let is_group_chat = chat_jid.ends_with("@g.us");
+                            for hs_msg in full_conv.messages.iter().take(25) {
+                                let Some(ref web_msg) = hs_msg.message else { continue };
+                                let Some(ref raw_msg) = web_msg.message else { continue };
+                                let unwrapped_dsm = wacore::messages::unwrap_device_sent(raw_msg.clone());
+                                let inner = unwrap_to_inner(&unwrapped_dsm);
+                                let body_opt = inner
+                                    .conversation
+                                    .clone()
+                                    .or_else(|| inner.extended_text_message.as_ref().and_then(|e| e.text.clone()));
+                                let Some(body) = body_opt.filter(|s| !s.trim().is_empty()) else { continue };
+                                let msg_id = web_msg.key.id.clone().unwrap_or_default();
+                                if msg_id.is_empty() {
+                                    continue;
+                                }
+                                let is_from_me = web_msg.key.from_me.unwrap_or(false);
+                                let sender = if is_from_me {
+                                    match &own_sender {
+                                        Some(own) => own.clone(),
+                                        None => {
+                                            debug!(msg_id = %msg_id, "skipping own history message: own JID unknown");
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    // History sync puts a group sender in WebMessageInfo.participant;
+                                    // key.participant is usually empty there.
+                                    let participant = web_msg
+                                        .key
+                                        .participant
+                                        .clone()
+                                        .or_else(|| web_msg.participant.clone())
+                                        .filter(|p| !p.is_empty());
+                                    match participant {
+                                        Some(p) => resolve_sender(&p, None, &st).await,
+                                        None if !is_group_chat => resolve_sender(&chat_jid, None, &st).await,
+                                        None => {
+                                            debug!(msg_id = %msg_id, chat = %chat_jid, "skipping group history message without sender");
+                                            continue;
+                                        }
+                                    }
+                                };
+                                let ts = web_msg.message_timestamp.unwrap_or(0) as i64;
+                                // History goes to the history table only. It is not re-announced as a
+                                // live `Inbound` event; consumers pick it up through /api/history.
+                                if let Err(e) = st
+                                    .insert_inbound(&chat_jid, &sender, &msg_id, "text", Some(&body), ts, None)
+                                    .await
+                                {
+                                    debug!(error = %e, msg_id = %msg_id, "history message not stored (may be duplicate)");
+                                }
+                            }
+                        }
+                    });
+                }
             } else {
                 info!("joined new group (could not decode conversation)");
             }
@@ -3024,11 +3130,6 @@ async fn handle_event(
                             label: None,
                         },
                     )));
-                    if let Ok(Some(triage_row)) = st.get_chat_triage(&chat_jid).await {
-                        let _ = et.send(Arc::new(crate::bridge_events::BridgeEvent::TriageUpdate(
-                            Box::new(triage_row),
-                        )));
-                    }
                 }
             });
         }
@@ -3165,6 +3266,31 @@ async fn extract_content(
 }
 
 /// Inner recursive extractor with depth limit.
+/// `ProtocolMessage.Type.REVOKE`
+const PROTOCOL_REVOKE: i32 = 0;
+/// `ProtocolMessage.Type.MESSAGE_EDIT`
+const PROTOCOL_MESSAGE_EDIT: i32 = 14;
+
+/// Build an `Edit` from a protocol message carrying `key` (the edited message) and
+/// `edited_message` (its new content). Used for both the legacy wrapper and MESSAGE_EDIT.
+fn edit_from_protocol(proto: &wa::message::ProtocolMessage) -> InboundContent {
+    let target_id = proto.key.as_ref().and_then(|k| k.id.clone()).unwrap_or_default();
+    let edited = proto.edited_message.as_deref();
+    let new_text = edited
+        .and_then(|m| {
+            m.conversation.clone().or_else(|| {
+                m.extended_text_message.as_ref().and_then(|e| e.text.clone())
+            })
+        })
+        .unwrap_or_default();
+    let mentions = edited
+        .and_then(|m| m.extended_text_message.as_ref())
+        .and_then(|e| e.context_info.as_ref())
+        .map(|ci| ci.mentioned_jid.clone())
+        .unwrap_or_default();
+    InboundContent::Edit { target_id, new_text, mentions }
+}
+
 async fn extract_content_inner(
     msg: &wa::Message,
     client: &Arc<Client>,
@@ -3407,45 +3533,28 @@ async fn extract_content_inner(
         return ExtractResult::Unhandled;
     }
 
-    // --- Edit (incoming edit from others) ---
+    // --- Edit, legacy form: edited_message { protocol_message { edited_message } } ---
     if let Some(ref edited) = msg.edited_message {
         if let Some(ref inner) = edited.message {
             if let Some(ref proto) = inner.protocol_message {
-                let target_id = proto
-                    .key
-                    .as_ref()
-                    .and_then(|k| k.id.clone())
-                    .unwrap_or_default();
-                let new_text = proto
-                    .edited_message
-                    .as_ref()
-                    .and_then(|m| {
-                        m.conversation.clone().or_else(|| {
-                            m.extended_text_message
-                                .as_ref()
-                                .and_then(|e| e.text.clone())
-                        })
-                    })
-                    .unwrap_or_default();
-                let mentions = proto.edited_message.as_ref()
-                    .and_then(|m| m.extended_text_message.as_ref())
-                    .and_then(|e| e.context_info.as_ref())
-                    .map(|ci| ci.mentioned_jid.clone())
-                    .unwrap_or_default();
-                return ExtractResult::Content(InboundContent::Edit { target_id, new_text, mentions });
+                return ExtractResult::Content(edit_from_protocol(proto));
             }
         }
     }
 
-    // --- Protocol message (revokes / deletes) ---
+    // --- Protocol message (revokes / deletes, edits) ---
     if let Some(ref proto) = msg.protocol_message {
         // Revoke = type 0 (REVOKE) with a key
-        if proto.r#type == Some(0) {
+        if proto.r#type == Some(PROTOCOL_REVOKE) {
             if let Some(ref key) = proto.key {
                 return ExtractResult::Content(InboundContent::Revoke {
                     target_id: key.id.clone().unwrap_or_default(),
                 });
             }
+        }
+        // Edit, current form: protocol_message { type: MESSAGE_EDIT, key, edited_message }
+        if proto.r#type == Some(PROTOCOL_MESSAGE_EDIT) && proto.edited_message.is_some() {
+            return ExtractResult::Content(edit_from_protocol(proto));
         }
     }
 
@@ -4025,6 +4134,8 @@ fn message_kind(msg: &wa::Message) -> &'static str {
         "location"
     } else if msg.contact_message.is_some() || msg.contacts_array_message.is_some() {
         "contact"
+    } else if msg.secret_encrypted_message.is_some() {
+        "secret_encrypted"
     } else {
         "other"
     }
@@ -4084,6 +4195,55 @@ fn rand_jitter_ms(base_ms: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn edit_proto(r#type: i32, target: &str, new_text: &str) -> wa::message::ProtocolMessage {
+        wa::message::ProtocolMessage {
+            r#type: Some(r#type),
+            key: Some(wa::MessageKey { id: Some(target.into()), ..Default::default() }),
+            edited_message: Some(Box::new(wa::Message {
+                conversation: Some(new_text.into()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_edit_from_protocol_message_edit() {
+        // Current WhatsApp edit form: protocol_message type MESSAGE_EDIT (14).
+        let proto = edit_proto(PROTOCOL_MESSAGE_EDIT, "AC1A9E569A93D6F2", "Olha editei");
+        match edit_from_protocol(&proto) {
+            InboundContent::Edit { target_id, new_text, mentions } => {
+                assert_eq!(target_id, "AC1A9E569A93D6F2");
+                assert_eq!(new_text, "Olha editei");
+                assert!(mentions.is_empty());
+            }
+            other => panic!("expected Edit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_edit_from_protocol_extended_text_and_mentions() {
+        let mut proto = edit_proto(PROTOCOL_MESSAGE_EDIT, "X", "");
+        proto.edited_message = Some(Box::new(wa::Message {
+            extended_text_message: Some(Box::new(wa::message::ExtendedTextMessage {
+                text: Some("hi @alice".into()),
+                context_info: Some(Box::new(wa::ContextInfo {
+                    mentioned_jid: vec!["1@s.whatsapp.net".into()],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }));
+        match edit_from_protocol(&proto) {
+            InboundContent::Edit { new_text, mentions, .. } => {
+                assert_eq!(new_text, "hi @alice");
+                assert_eq!(mentions, vec!["1@s.whatsapp.net".to_string()]);
+            }
+            other => panic!("expected Edit, got {other:?}"),
+        }
+    }
 
     #[test]
     fn test_normalize_phone() {

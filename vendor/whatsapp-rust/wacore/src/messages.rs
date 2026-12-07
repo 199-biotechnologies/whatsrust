@@ -190,6 +190,14 @@ pub fn parse_message_info(
         }
     } else if from.matches_user_or_lid(own_jid, own_lid) {
         let recipient = attrs.optional_jid("recipient");
+        let recipient_alt = attrs
+            .optional_jid("recipient_pn")
+            .or_else(|| attrs.optional_jid("recipient_lid"));
+        let sender_alt = if from.server == jid::HIDDEN_USER_SERVER {
+            attrs.optional_jid("sender_pn")
+        } else {
+            attrs.optional_jid("sender_lid")
+        };
         let chat = recipient
             .as_ref()
             .map(|r| r.to_non_ad())
@@ -199,6 +207,8 @@ pub fn parse_message_info(
             sender: from.clone(),
             is_from_me: true,
             recipient,
+            recipient_alt,
+            sender_alt,
             ..Default::default()
         }
     } else {

@@ -1172,6 +1172,23 @@ impl Client {
         // the primary device). The actual content (reactions, text, etc.)
         // is nested inside device_sent_message.message and must be
         // extracted before protocol checks or dispatch.
+        let mut info = info.clone();
+        if let Some(ref dsm) = original_msg.device_sent_message {
+            if let Some(ref dest_str) = dsm.destination_jid {
+                if let Ok(dest_jid) = dest_str.parse::<Jid>() {
+                    let dest_non_ad = dest_jid.to_non_ad();
+                    if info.source.recipient.is_none() {
+                        info.source.recipient = Some(dest_non_ad.clone());
+                    }
+                    info.source.chat = dest_non_ad;
+                }
+                info.device_sent_meta = Some(wacore::types::message::DeviceSentMeta {
+                    destination_jid: dest_str.clone(),
+                    phash: dsm.phash.clone().unwrap_or_default(),
+                });
+            }
+        }
+        let info = &info;
         let mut msg = wacore::messages::unwrap_device_sent(original_msg);
 
         // Post-decryption logic (SKDM, sync keys, etc.)

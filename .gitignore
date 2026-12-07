@@ -9,3 +9,7 @@ downloads/
 .worktrees/
 .DS_Store
 review-pack/
+
+# whatsrust-pilot local config and data
+pilot.toml
+pilot.db*

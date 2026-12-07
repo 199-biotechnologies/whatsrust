@@ -17,7 +17,7 @@ Pure Rust WhatsApp bridge. Single binary, no Node.js.
 - `src/bridge_events.rs` — broadcast event bus: BridgeEvent, OutboundStatusEvent, OutboundJobState, DeliveryStatus
 - `src/api.rs` — REST API server (58 endpoints) + SSE streaming + CLI HTTP client
 - `src/mcp.rs` — MCP server (33 tools, JSON-RPC over stdio, proxies to HTTP daemon)
-- `src/storage.rs` — rusqlite Signal Protocol store + typed outbound queue + inbound history (v8 with media_path) + search
+- `src/storage.rs` — rusqlite Signal Protocol store + typed outbound queue + inbound history (media_path) + search + WhatsApp/local labels
 - `src/polls.rs` — poll crypto (HKDF-SHA256 + AES-256-GCM)
 - `src/dedup.rs` — generation-tracked DashMap dedup
 - `src/read_receipts.rs` — batched receipt scheduler
@@ -25,6 +25,7 @@ Pure Rust WhatsApp bridge. Single binary, no Node.js.
 - `src/instance_lock.rs` — single-instance file lock
 - `src/lib.rs` — library crate entry: all modules pub (consumed by habb)
 - `src/main.rs` — binary: daemon mode (REPL + API) + CLI client (57 commands) + MCP mode
+- `crates/whatsrust-pilot/` — companion service (separate binary, own `pilot.db`): history mirror via REST/SSE now; triage, web UI and agent jobs in later phases. Design: `docs/plans/2026-12-07-whatsrust-pilot-design.md`. Talks to the daemon only over HTTP, never links the bridge or wa-rs
 
 ## Patterns
 - SQLite-first sends: all 17 ops enqueue to SQLite via `enqueue_job()`, worker executes via `execute_job()`
@@ -34,7 +35,13 @@ Pure Rust WhatsApp bridge. Single binary, no Node.js.
 - `parse_jid()` for JID normalization (phone → @s.whatsapp.net, group → @g.us)
 - `parking_lot::Mutex<Connection>` + `spawn_blocking` for SQLite
 - `extract_content_inner` recursive descent for inbound message parsing
-- Schema migrations via version check in `Store::new()` (currently v8)
+- Schema migrations via version check in `Store::new()` (currently v10; v10 dropped the old in-bridge `chat_triage` table)
 - Token-bucket rate limiter (burst + sustained rate) for anti-ban pacing
 - Chat management ops (pin, mute, archive, mark-read, delete, star) use direct client calls, not the outbound queue
 - Status/story sending (text, image, video, revoke) goes through the outbound queue like regular messages
+
+## whatsrust-pilot
+- AI features (summaries, project tagging, drafts, coding-agent jobs) live in `crates/whatsrust-pilot`, NOT in the bridge. Keep the bridge a plain WhatsApp bridge so it stays easy to sync with upstream.
+- Config: `pilot.toml` (gitignored; template `crates/whatsrust-pilot/pilot.example.toml`). Data: `pilot.db` (gitignored).
+- Run: `cargo run -p whatsrust-pilot -- --config pilot.toml run` with the daemon running.
+- Agents are the vendors' own CLIs (claude, codex, agy) logged in by the owner; never reuse their OAuth tokens in other tools.

@@ -323,10 +323,16 @@ impl Client {
         };
 
         // Extract the actual message content
-        let Some(message) = web_msg_info.message else {
+        let Some(raw_message) = web_msg_info.message else {
             warn!("PDO response WebMessageInfo missing message content");
             return;
         };
+        let message = wacore::messages::unwrap_device_sent(raw_message);
+        if let Some(ref remote_str) = web_msg_info.key.remote_jid {
+            if let Ok(remote_jid) = remote_str.parse::<Jid>() {
+                message_info.source.chat = remote_jid.to_non_ad();
+            }
+        }
 
         if message_info.ephemeral_expiration.is_none() {
             use wacore::proto_helpers::MessageExt;
@@ -427,10 +433,7 @@ impl Client {
         info: &MessageInfo,
         immediate: bool,
     ) {
-        // Don't send PDO for our own messages or status broadcasts
-        if info.source.is_from_me {
-            return;
-        }
+        // Don't send PDO for status broadcasts
         if info.source.chat.server == wacore_binary::jid::BROADCAST_SERVER {
             return;
         }

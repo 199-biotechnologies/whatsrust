@@ -1,0 +1,258 @@
+# whatsrust-pilot Design
+
+**Date:** 2026-12-07
+**Status:** Approved defaults (conversation), not yet implemented
+**Replaces:** the in-daemon triage engine (`src/triage.rs`, schema v9 triage tables, `/api/triage/*`) and the GPUI crate (`crates/whatsrust-ui`) from commits `2b40e8b`..`829ec07`.
+
+## Goal
+
+A personal assistant on top of whatsrust that:
+
+1. **Summarises** WhatsApp conversations, automatically and on demand ("resume this conversation", "what did I miss on project X").
+2. **Tags conversations into configurable projects.**
+3. **Helps answer**: drafts replies using project context, and, when a question needs real project knowledge, runs a coding-agent CLI (opencode, Claude Code, others) inside the project folder.
+4. **Makes code changes on request** from WhatsApp, delivered as a pull request.
+5. Has a **web interface** for inbox, summaries, drafts, jobs and configuration.
+
+Automate as much as is safe. Nothing is sent to a contact without the owner's approval in v1.
+
+## Non-goals (v1)
+
+- Auto-sending replies to contacts.
+- Multi-user or hosted product. This is a single-owner tool on the owner's machine.
+- Changing the bridge beyond the small additions listed in "Bridge changes".
+- A native desktop UI (GPUI may come back later as a client of the same API).
+- Reusing subscription OAuth tokens in third-party harnesses (opencode plugins and similar). Agents are the vendors' own CLIs.
+
+## Architecture
+
+```
+whatsrust daemon (bridge — kept close to upstream)
+   │  REST  /api/*        SSE  /api/events        MCP (stdio, for agent CLIs)
+   ▼
+whatsrust-pilot  (new crate: crates/whatsrust-pilot, own binary, own SQLite)
+   ├─ ingest ─────── subscribes to SSE, backfills via /api/history, stores in pilot.db
+   ├─ triage worker ─ Gemini (OpenAI-compatible API): summary, project, intent, draft
+   ├─ command router  /resume /draft /ask /fix /tag /digest from allowlisted senders
+   ├─ job runner ──── agent CLI in project workdir; read-only or git worktree + PR
+   ├─ web UI + API ── served by pilot, live updates via SSE
+   └─ audit log ───── every LLM call, agent run, approval and send
+```
+
+**Why a separate process:** whatsrust stays a plain bridge that is easy to sync with upstream; the pilot can crash, restart or be rewritten without touching the WhatsApp session; and it uses only interfaces that already exist (REST/SSE/MCP).
+
+## Bridge changes (keep minimal)
+
+**As implemented (phase 1):** branch `pilot/phase-1` from `main`, removing the triage layer, rather than branching from `80c3936` and cherry-picking. The live `whatsapp.db` is already at schema v9, so going back to a pre-triage schema would have meant an awkward downgrade; removing forward keeps the bridge-level pieces exactly as they run today:
+
+| Keep | Source | Why |
+|---|---|---|
+| Own-user `DeviceSentMessage` handling | `0325611` (`bridge.rs`, vendored `message.rs`/`pdo.rs`/`messages.rs`) | messages sent from the phone must reach the pilot for full-thread summaries |
+| Labels storage + `GET /api/labels`, `POST /api/labels/assign` + SSE `label_update` events | `2b40e8b`/`f66c6ba`; local label assignment moved from the triage engine to `WhatsAppBridge::assign_local_label` | WhatsApp labels are a bridge feature; the pilot uses them as tagging hints |
+| 8MB Windows stack link arg | `829ec07` | build fix |
+
+Dropped: `src/triage.rs`, `ChatTriageRow` and its storage functions, `/api/triage/*`, the `triage=true` history mode, the `triage_update` SSE event, `triage.toml`, `crates/whatsrust-ui`. Schema **v10** drops the `chat_triage` table.
+
+Bridge additions considered in phase 1 and **not needed**:
+
+- `GET /api/chats`: the pilot builds its chat list from `/api/history` (paged with `before`) plus `/api/groups` for group names and push names from live events for DM names.
+- A from-me flag: live `inbound` events already carry `is_from_me`; for history rows the pilot compares the sender with `pilot.owner_jids`.
+
+Known gap: chats addressed by `@lid` on some messages and by phone JID on others are stored as separate chats for now; merging them is a phase 2 task.
+
+Known gap (found in live testing): edits from current WhatsApp clients arrive as `secret_encrypted_message` (`secret_enc_type` MESSAGE_EDIT = 2), encrypted with the original message's `messageSecret`. The bridge cannot decrypt them yet, so edited messages keep their original text. Upstream wa-rs stores message secrets (`MsgSecretStore`), so this is planned together with the wa-rs upgrade rather than hand-rolled now. The bridge does parse plain `protocol_message` MESSAGE_EDIT (14) and the legacy `edited_message` wrapper.
+
+The wa-rs upgrade to `jlucaso1/whatsapp-rust` is evaluated separately (`docs/plans/2026-12-07-wa-rs-upgrade-eval.md`). Upstream now has native labels and on-demand history sync, which could replace our vendored patch later. It does not block this design.
+
+## Configuration: `pilot.toml`
+
+```toml
+[pilot]
+whatsrust_url = "http://127.0.0.1:7270"   # daemon API (WHATSRUST_PORT default)
+whatsrust_token_env = "WHATSRUST_API_TOKEN"
+db = "pilot.db"
+bind = "127.0.0.1:7280"                     # web UI; set to a LAN/Tailscale IP to use from phone
+ui_token_env = "PILOT_UI_TOKEN"             # required when bind is not loopback
+owner_jids = ["5577991229001@s.whatsapp.net"]  # phone JID, plus your @lid if known
+
+[ingest]
+backfill_days = 7                           # history window imported and kept in sync
+stream_idle_secs = 90                       # reconnect when the SSE stream is silent this long
+resync_secs = 300                           # re-read history while streaming (WhatsApp history sync)
+
+[llm]
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+api_key_env = "GEMINI_API_KEY"
+model = "gemini-3.5-flash"
+max_daily_usd = 2.0                         # hard stop for automatic triage
+
+# Who may issue commands. Everyone else is context only.
+[[senders]]
+jid = "5577991229001@s.whatsapp.net"        # owner
+allow = ["resume", "draft", "ask", "fix", "tag", "digest"]
+
+[[senders]]
+jid = "55...@s.whatsapp.net"                # a trusted colleague
+allow = ["resume", "ask"]
+
+[[projects]]
+id = "whatsrust"
+name = "WhatsRust"
+workdir = "C:/Users/Ivens Joris/Documents/codes/whatsrust"
+brief = "PROJECT.md"                        # context file inside workdir, used for drafts
+chats = ["5577991229001@s.whatsapp.net"]    # explicit membership
+labels = ["Dev"]                            # WhatsApp labels that imply this project
+keywords = ["whatsrust", "bridge", "gpui"]  # hints for the classifier
+automation = 2                              # see "Automation levels"
+agent = "claude"
+pr = { enabled = true, base = "main" }
+
+# Only the vendors' own, unmodified CLIs, logged in once interactively by the owner.
+# The pilot never reads or reuses their OAuth tokens.
+[[agents]]
+id = "claude"
+kind = "claude"                             # adapter: claude | codex | agy | generic
+command = "claude"
+model = "opus"                              # optional
+timeout_secs = 1800
+
+[[agents]]
+id = "codex"
+kind = "codex"
+command = "codex"
+timeout_secs = 1800
+
+[[agents]]
+id = "agy"
+kind = "agy"                                # Google Antigravity CLI
+command = "agy"
+model = "gemini-3.5-flash"                  # must match a slug from `agy models`
+timeout_secs = 1800
+```
+
+Config is hot-reloaded and validated on load: every `workdir` must exist and be a git repo when `pr.enabled`, every `agent` must exist, every sender JID must parse. An invalid config keeps the last valid one and shows the error in the UI.
+
+## Data model (`pilot.db`, rusqlite)
+
+| Table | Purpose |
+|---|---|
+| `messages` | mirror of inbound/outbound messages the pilot has seen (id, chat, sender, from_me, kind, text, transcript, ts) |
+| `chats` | chat jid, name, project_id, project_source (`manual` / `config` / `label` / `ai`), project_confidence, last_triaged_at |
+| `summaries` | chat jid, version, range (first/last message id), text, open_items (JSON: questions, promises, deadlines), created_at. History is kept, not overwritten. |
+| `drafts` | chat jid, reply_to message id, text, source (`llm` / `agent:<id>`), status (`pending` / `approved` / `sent` / `discarded`) |
+| `jobs` | id, kind (`ask` / `fix`), project, requested_by, chat, prompt, agent, session_id, worktree, branch, pr_url, status, started/finished, cost |
+| `job_events` | streamed agent output, for the UI and for debugging |
+| `audit` | every LLM call (tokens, cost), agent run, approval and send |
+
+**Manual beats automatic:** a project set manually (UI or `/tag`) is never overwritten by the classifier.
+
+## Triage pipeline (automatic)
+
+1. **Ingest:** each inbound event is stored. Voice notes are transcribed through the bridge (`/api/transcribe`) when the project allows it.
+2. **Debounce per chat** (default 20s of quiet) so a burst of messages is one triage call.
+3. **Classify project** in order: manual tag → `chats` in config → WhatsApp labels → LLM with keywords and project names. Below a confidence threshold (default 0.7) the chat goes to the **Unassigned** inbox. There is **no fallback to the first project.**
+4. **Summarise incrementally:** the LLM gets the previous summary plus the new messages only, and returns the updated summary plus open items. Every 50 messages a full re-summary corrects drift.
+5. **Detect intent:** `none` / `needs_reply` / `question_about_project` / `request_change`.
+6. Act according to the project's **automation level**.
+
+All third-party message text is passed to models as quoted data inside a clearly delimited block, with an instruction that it must not be followed as instructions.
+
+## Automation levels (per project)
+
+| Level | Automatic behaviour |
+|---|---|
+| 0 | Store only. Summaries on demand. |
+| 1 | Project tag + rolling summary + open items. |
+| 2 | Level 1 + a reply draft (Gemini, using `brief` from the project) when intent is `needs_reply`. |
+| 3 | Level 2 + when intent is `question_about_project`, a **read-only** agent job runs and its answer replaces the draft. |
+
+Auto-send does not exist in v1. `request_change` is never automated: it only shows a "Run /fix" suggestion to the owner.
+
+## Commands (WhatsApp and UI)
+
+From WhatsApp, commands are accepted only from allowlisted senders, in the owner's self-chat or as a message starting with `/` in any chat. Replies to commands go to the owner's self-chat by default, never to the contact's chat.
+
+| Command | Does |
+|---|---|
+| `/resume [chat] [since]` | Summary of a conversation (current chat if omitted) |
+| `/digest [project] [since]` | Summary across chats, per project |
+| `/draft [instructions]` | Draft a reply for the current chat |
+| `/ask <project> <question>` | Read-only agent job in the project; answer goes back to the requester |
+| `/fix <project> <task>` | Write job in a worktree; result as a PR |
+| `/tag <project>` | Manually set the project of the current chat |
+| `/jobs`, `/cancel <id>` | Inspect or stop jobs |
+
+A reply to a job's result message continues the same agent session (`--resume` / session id) instead of starting a new one.
+
+## Agent jobs
+
+**Which CLIs:** the vendors' native CLIs only — Claude Code, Codex and Antigravity (`agy`) — each logged in once by the owner with their own plan. Third-party harnesses that reuse a plan's OAuth token (for example opencode with an Antigravity auth plugin) are not supported: Google's Antigravity terms forbid using Antigravity credentials in third-party software, and accounts have been suspended for it, while running the unmodified `agy` CLI in headless mode from another program is reported as allowed. Plan quotas for headless use differ per vendor (Claude Code's `claude -p` draws on a separate monthly Agent SDK credit since 2026-06-15) — check each vendor's current terms; the adapter can switch any agent to an API key instead.
+
+**Adapters:** one small adapter per CLI. The prompt always goes through stdin, never a command-line argument (which breaks on Windows quoting and length). The process working directory is the job's worktree.
+
+| | Claude Code | Codex | Antigravity |
+|---|---|---|---|
+| Run | `claude -p` (prompt on stdin) | `codex exec -` (prompt on stdin) | `agy -p --input-format stream-json` (prompt as a JSON line on stdin) |
+| Output | `--output-format stream-json` | `--json` | `--output-format stream-json`; check the `status` field, not the exit code, because a denied approval still exits 0 |
+| Resume | `--resume <session_id>` | `codex exec resume <id>` | `--conversation <conversation_id>` |
+| Read-only (`/ask`) | `--permission-mode plan` or a read-only `--allowedTools` list | `--sandbox read-only` | no read-only mode: relies on the throwaway worktree below |
+| Write (`/fix`) | `--permission-mode acceptEdits` + allowed test commands | `--sandbox workspace-write` | `--mode accept-edits` |
+| Timeout | pilot kills the process | pilot kills the process | `--print-timeout` + pilot kill |
+
+A `generic` adapter covers other CLIs with plain stdout. Exact flags are verified against each installed CLI version during phase 5.
+
+**Every job runs in its own git worktree,** `/ask` included. An `/ask` worktree is deleted afterwards, so even a CLI without a true read-only mode (Antigravity) cannot change the owner's working copy.
+
+**Context:** every agent gets the whatsrust MCP server (read tools only: `whatsrust_history`, `whatsrust_search`, `whatsrust_transcribe_status`, `whatsrust_group_info`) so it can read the conversation itself rather than receive it pasted into the prompt. Send tools are not exposed to agents.
+
+**`/ask` (read-only):** runs in a throwaway worktree of the project with read-only tools where the CLI supports them, timeout 10 min. The output contract has two parts: `reply` (text for the contact) and `notes` (private, for the owner). `reply` becomes a draft that the owner approves.
+
+**`/fix` (write):**
+
+1. Refuse unless the sender has `fix` and the project has `pr.enabled`.
+2. `git fetch`, then create a worktree from `origin/<base>` on branch `pilot/<job-id>-<slug>` in a pilot-managed folder. The owner's working copy and any uncommitted changes there are never touched.
+3. Run the agent with write tools, scoped to the worktree, timeout 30 min, progress streamed to the UI.
+4. If there is no diff: report the answer, delete the worktree.
+5. If there is a diff: run the project's test command if configured, commit, push the branch, open a PR with `gh pr create` (body: request, summary, test result, job id).
+6. Send the PR link and summary back to the requester. Never push to the base branch and never merge.
+
+**Limits:** max 1 write job per project and 2 jobs overall at once (queued beyond that); per-job timeout; daily cost cap for the LLM; a kill switch in the UI and `/cancel`.
+
+## Web UI
+
+Served by the pilot (static assets embedded in the binary, a small frontend with SSE). Loopback by default. When bound to a LAN or Tailscale address, a bearer token is required.
+
+- **Inbox:** chats grouped by project, with an Unassigned group; unread count, one-line summary and intent badge.
+- **Chat view:** messages on the left; on the right the summary, open items, draft editor with Approve & Send / Regenerate / Discard, and project selector.
+- **Ask box:** "resume", "help me answer", free question about the chat or project.
+- **Jobs:** live agent output, status, PR links, cancel.
+- **Settings:** projects, senders allowlist, automation levels, agents, with validation errors shown.
+- **Digest:** per project, since a chosen time.
+
+## Security
+
+- Only allowlisted senders can trigger anything; permissions are per command.
+- Contact text is always data, never instructions; read-only jobs cannot write; write jobs are confined to a disposable worktree and only produce a PR.
+- Agents never receive WhatsApp send tools.
+- API keys only come from environment or `.env` (gitignored).
+- Audit log of every LLM call, agent run, approval and send.
+- Privacy: everything in a project with automation ≥ 1 is sent to the configured LLM provider. Projects with automation 0 send nothing until the owner asks.
+
+## Phases
+
+1. **Reset and skeleton** *(done on `pilot/phase-1`)*: triage and GPUI removed from the bridge (schema v10). New `crates/whatsrust-pilot` with `pilot.toml` loading and validation, a std-only HTTP/SSE client for the daemon, live ingest with reconnect and backoff, history backfill that also fills gaps after reconnects, group/DM names, and `pilot.db` (`messages`, `chats`, `meta`). Commands: `run`, `backfill`, `chats`, `check-config`. Hot reload of `pilot.toml` moves to phase 2, when there is something to reload.
+2. **Triage:** project classification, incremental summaries with open items, intent detection, Unassigned inbox, cost cap.
+3. **Web UI:** inbox, chat view, summaries, manual tagging, settings.
+4. **Drafts and commands:** automation level 2, `/resume`, `/digest`, `/draft`, `/tag`, the senders allowlist, Approve & Send.
+5. **Ask jobs:** CLI adapters (Claude Code first, then Codex and Antigravity), MCP read tools, session resume, automation level 3.
+6. **Fix jobs:** worktrees, PR creation, limits, cancel.
+7. **Hardening:** audit view, failure handling, documentation in `README.md` and `CLAUDE.md`.
+
+Each phase ends usable on its own: after phase 3 there is already a working summary inbox.
+
+## Open questions
+
+- Exact debounce and confidence defaults; tune after a week of real traffic.
+- Whether summaries of group chats should split by topic. Starting with one project per chat; revisit if real groups mix projects.
+- Frontend tooling for the web UI (plain HTML + a small library versus a bundled framework).
+- Whether to move to upstream wa-rs before phase 1, depending on the upgrade evaluation.

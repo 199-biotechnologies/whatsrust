@@ -5,3 +5,7 @@ wacore-binary = { path = "vendor/whatsapp-rust/wacore/binary" }
 waproto = { path = "vendor/whatsapp-rust/waproto" }
 whatsapp-rust-tokio-transport = { path = "vendor/whatsapp-rust/transports/tokio-transport" }
 whatsapp-rust-ureq-http-client = { path = "vendor/whatsapp-rust/http_clients/ureq-client" }
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/STACK:8388608"]
+
