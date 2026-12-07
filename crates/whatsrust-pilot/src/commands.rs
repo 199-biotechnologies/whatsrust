@@ -1,4 +1,4 @@
-//! WhatsApp commands: `/resume`, `/digest`, `/draft`, `/tag`, `/help`.
+//! WhatsApp commands: `/resume`, `/digest`, `/draft`, `/tag`, `/ask`, `/jobs`, `/cancel`, `/help`.
 //!
 //! - Accepted from the owner (always) and from `[[senders]]` for the commands they allow;
 //!   anyone else is ignored silently.
@@ -18,11 +18,12 @@ use crate::assist::{self, display_name, ChatMatch};
 use crate::config::{same_user, ConfigHandle};
 use crate::db::{now_secs, ChatRow, Db, Message, ProjectSource, Source};
 use crate::http::DaemonClient;
+use crate::jobs::Ask;
 use crate::triage::Triage;
 
-/// Commands phase 4 runs; the rest of `config::COMMANDS` answer "not available yet".
-const RUNNABLE: &[&str] = &["help", "resume", "digest", "draft", "tag"];
-const LATER: &[&str] = &["ask", "fix", "jobs", "cancel"];
+/// Commands that run; the rest of `config::COMMANDS` answer "not available yet".
+const RUNNABLE: &[&str] = &["help", "resume", "digest", "draft", "tag", "ask", "jobs", "cancel"];
+const LATER: &[&str] = &["fix"];
 const MAX_AGE_SECS: i64 = 600;
 
 /// A stored live message that starts with `/`.
@@ -73,6 +74,28 @@ impl Outbox for DaemonClient {
     }
 }
 
+/// Send a pilot message (command reply, job result) to `jid`, the owner's self-chat, and
+/// record it as a bot message so it is neither a command nor conversation.
+pub fn send_bot_message(db: &mut Db, outbox: &dyn Outbox, jid: &str, text: &str) -> Result<()> {
+    let id = outbox.send_text(jid, text)?;
+    db.add_bot_message(&id, jid)?;
+    db.insert_message(
+        &Message {
+            message_id: id,
+            chat_jid: jid.to_string(),
+            sender_jid: jid.to_string(),
+            sender_name: None,
+            from_me: true,
+            kind: "text".into(),
+            text: Some(text.to_string()),
+            media_path: None,
+            timestamp: now_secs(),
+        },
+        Source::Pilot,
+    )?;
+    Ok(())
+}
+
 pub struct Commands {
     cfg: ConfigHandle,
     triage: Triage,
@@ -86,7 +109,9 @@ impl Commands {
 
     /// Run a command message if allowed. Returns the reply sent to the self-chat, if any.
     pub fn handle(&mut self, m: &CommandMsg) -> Result<Option<String>> {
-        let Some((cmd, args)) = parse(&m.text) else { return Ok(None) };
+        let Some((cmd, args)) = parse(&m.text) else {
+            return Ok(None);
+        };
         if now_secs() - m.timestamp > MAX_AGE_SECS {
             return Ok(None);
         }
@@ -120,25 +145,8 @@ impl Commands {
 
         let self_chat = cfg.self_chat();
         let db = self.triage.db_mut();
-        match self.outbox.send_text(&self_chat, &text) {
-            Ok(id) => {
-                db.add_bot_message(&id, &self_chat)?;
-                db.insert_message(
-                    &Message {
-                        message_id: id,
-                        chat_jid: self_chat.clone(),
-                        sender_jid: self_chat.clone(),
-                        sender_name: None,
-                        from_me: true,
-                        kind: "text".into(),
-                        text: Some(text.clone()),
-                        media_path: None,
-                        timestamp: now_secs(),
-                    },
-                    Source::Pilot,
-                )?;
-            }
-            Err(e) => warn!(error = %format!("{e:#}"), "could not send the command reply"),
+        if let Err(e) = send_bot_message(db, self.outbox.as_ref(), &self_chat, &text) {
+            warn!(error = %format!("{e:#}"), "could not send the command reply");
         }
         db.finish_command(&m.message_id, status, Some(&body))?;
         db.audit(
@@ -222,8 +230,118 @@ impl Commands {
                     Ok(format!("*{}* → {} (manual).", display_name(&chat), p.name))
                 }
             }
-            other => bail!("/{other} is not available yet; it arrives with agent jobs (phases 5–6)."),
+            "ask" => self.ask(args, m),
+            "jobs" => {
+                let jobs = self.triage.db().jobs(None, 8)?;
+                if jobs.is_empty() {
+                    return Ok("No jobs yet. Start one with /ask <project> <question>.".into());
+                }
+                let lines: Vec<String> = jobs
+                    .iter()
+                    .map(|j| {
+                        let icon = match j.status.as_str() {
+                            "queued" => "⏳",
+                            "running" => "▶️",
+                            "done" => "✅",
+                            "cancelled" => "⏹",
+                            _ => "⚠️",
+                        };
+                        let q: String = j.question.chars().take(60).collect();
+                        format!("{icon} #{} {} · {}: {q}", j.id, j.status, j.project_id)
+                    })
+                    .collect();
+                Ok(format!("{}\n\nDetails: http://{}/#/jobs", lines.join("\n"), cfg.pilot.bind))
+            }
+            "cancel" => {
+                let id: i64 = args
+                    .trim()
+                    .trim_start_matches('#')
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("usage: /cancel <job number>"))?;
+                if self.triage.db_mut().request_cancel(id)? {
+                    Ok(format!("Stopping job #{id}."))
+                } else {
+                    bail!("job #{id} is not queued or running")
+                }
+            }
+            other => bail!("/{other} is not available yet; it arrives with fix jobs (phase 6)."),
         }
+    }
+
+    /// `/ask <project> <question>`, `/ask <question>` in a chat tagged with a project, or
+    /// `/ask #<job> <follow-up>`. Queues a read-only agent job; the answer comes to the
+    /// self-chat and, for a contact chat, is also saved as that chat's draft.
+    fn ask(&mut self, args: &str, m: &CommandMsg) -> Result<String> {
+        const USAGE: &str = "usage: /ask <project> <question>, or /ask #<job> <follow-up>";
+        let cfg = self.cfg.current();
+        let sender = if m.from_me { cfg.self_chat() } else { m.sender_jid.clone() };
+        let requested_by = format!("whatsapp:{sender}");
+        let notify = cfg.self_chat();
+        let args = args.trim();
+        if args.is_empty() {
+            bail!(USAGE);
+        }
+        if let Some(rest) = args.strip_prefix('#') {
+            let (num, question) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            let parent: i64 = num.parse().map_err(|_| anyhow::anyhow!(USAGE))?;
+            if question.trim().is_empty() {
+                bail!(USAGE);
+            }
+            let db = self.triage.db_mut();
+            let id = crate::jobs::enqueue_ask(
+                db,
+                &cfg,
+                &Ask {
+                    project: None,
+                    question,
+                    chat_jid: None,
+                    requested_by: &requested_by,
+                    notify_jid: Some(&notify),
+                    parent: Some(parent),
+                },
+            )?;
+            return Ok(format!(
+                "Job #{id} queued, following up #{parent}. The answer comes here. /cancel {id} to stop."
+            ));
+        }
+
+        let chat = if cfg.is_owner(&m.chat_jid) { None } else { self.triage.db().chat(&m.chat_jid)? };
+        let (first, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+        let (project, question) = match cfg.projects.iter().find(|p| p.id.eq_ignore_ascii_case(first)) {
+            Some(p) => (p.id.clone(), rest.trim()),
+            None => match chat.as_ref().and_then(|c| c.project_id.clone()) {
+                Some(p) => (p, args),
+                None => {
+                    let ids: Vec<&str> =
+                        cfg.projects.iter().filter(|p| p.agent.is_some()).map(|p| p.id.as_str()).collect();
+                    bail!(
+                        "which project? {USAGE} (projects with an agent: {})",
+                        if ids.is_empty() { "none".into() } else { ids.join(", ") }
+                    )
+                }
+            },
+        };
+        if question.is_empty() {
+            bail!(USAGE);
+        }
+        let chat_jid = chat.as_ref().map(|c| c.chat_jid.clone());
+        let db = self.triage.db_mut();
+        let id = crate::jobs::enqueue_ask(
+            db,
+            &cfg,
+            &Ask {
+                project: Some(&project),
+                question,
+                chat_jid: chat_jid.as_deref(),
+                requested_by: &requested_by,
+                notify_jid: Some(&notify),
+                parent: None,
+            },
+        )?;
+        let agent = cfg.project(&project).and_then(|p| p.agent.clone()).unwrap_or_default();
+        let about = chat.as_ref().map(|c| format!(", about the chat with *{}*", display_name(c))).unwrap_or_default();
+        let draft = if chat.is_some() { " and is saved as a draft there" } else { "" };
+        Ok(format!("Job #{id} queued: {agent} will look at {project}{about}. The answer comes here{draft}. /cancel {id} to stop."))
     }
 
     /// The chat named in `args`, else the chat the command was sent in (not the self-chat).
@@ -311,6 +429,9 @@ Commands (replies come here, to your own chat):
 /digest [project|unassigned] [24h|3d] — what happened, chats that need you first
 /draft <chat>: <instruction> — draft a reply for you to approve in the UI. In a chat: /draft <instruction>
 /tag <chat> <project|none> — set a chat's project. In a chat: /tag <project>
+/ask <project> <question> — a coding agent reads the project (read-only) and answers here. In a chat: /ask <question>, the answer is also saved as a draft
+/ask #<job> <question> — follow up on a job's answer
+/jobs — recent agent jobs; /cancel <job> — stop one
 /help — this list
 Nothing is ever sent to your contacts without your Approve & Send.";
 

@@ -224,6 +224,14 @@ impl Triage {
             }
         }
         self.db.finish_triage(&chat.chat_jid, Some(&result.intent), last.timestamp.max(chat.last_message_at))?;
+        // Automation 3: a question about the project gets a read-only agent answer as draft.
+        if result.intent == "question_about_project" && !last.from_me {
+            if let Some(p) = project_id.as_deref().and_then(|id| cfg.project(id)) {
+                if let Some(job) = crate::jobs::auto_ask(&mut self.db, &cfg, p, &chat.chat_jid)? {
+                    info!(chat = %chat.chat_jid, job, "queued an agent answer (automation 3)");
+                }
+            }
+        }
         info!(
             chat = %chat.chat_jid,
             project = project_id.as_deref().unwrap_or("-"),
@@ -272,7 +280,9 @@ impl Triage {
     }
 
     fn chat_labels(&self, chat_jid: &str) -> Vec<String> {
-        let Some(client) = &self.client else { return Vec::new() };
+        let Some(client) = &self.client else {
+            return Vec::new();
+        };
         match client.get_json(&format!("/api/labels?jid={chat_jid}")) {
             Ok(v) => v
                 .get("labels")
@@ -428,7 +438,9 @@ BRIEF>>>
 /// The project's brief file (`brief` inside `workdir`), capped at 6000 characters; empty when
 /// there is none or it cannot be read.
 pub fn project_brief(p: &crate::config::Project) -> String {
-    let Some(brief) = &p.brief else { return String::new() };
+    let Some(brief) = &p.brief else {
+        return String::new();
+    };
     match std::fs::read_to_string(p.workdir.join(brief)) {
         Ok(text) => text.chars().take(6000).collect(),
         Err(e) => {

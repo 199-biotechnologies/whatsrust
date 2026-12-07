@@ -51,19 +51,28 @@ allow = ["resume", "digest", "draft", "ask", "fix", "tag", "jobs", "cancel"]
 # labels = ["Dev"]
 # keywords = ["whatsrust", "bridge"]
 # automation = 1                  # 0 store only, 1 summary+tag, 2 +drafts, 3 +read-only agent answers
-# agent = "claude"
+# agent = "codex"                # agent for /ask: answers from a read-only copy of the code
 # pr = { enabled = true, base = "main" }
 
-# Native CLIs only, logged in once by you. The pilot never reuses their OAuth tokens.
+# Native CLIs only, logged in once by you (run each once in a terminal). The pilot never
+# reads or reuses their logins. Jobs run read-only in a throwaway git worktree.
 # [[agents]]
 # id = "claude"
 # kind = "claude"     # claude | codex | agy | generic
+# model = "opus"      # optional
+# timeout_secs = 1800
+# api_key_env = "ANTHROPIC_API_KEY"   # optional: use an API key instead of the CLI's login
 #
 # [[agents]]
 # id = "codex"
 # kind = "codex"
 #
 # [[agents]]
-# id = "agy"
-# kind = "agy"
+# id = "agy"          # Antigravity: headless it cannot run shell commands, so /ask often
+# kind = "agy"        # stops early. Prefer claude or codex for /ask.
 # model = "gemini-3.5-flash"
+
+# [jobs]
+# worktree_dir = "C:/pilot-jobs"   # default: <temp>/whatsrust-pilot-jobs; must be outside every project
+# max_concurrent = 2
+# ask_timeout_secs = 600

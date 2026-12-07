@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS messages (
@@ -92,6 +92,45 @@ CREATE TABLE IF NOT EXISTS audit (
     detail    TEXT NOT NULL                   -- JSON
 );
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit(ts DESC);
+";
+
+const SCHEMA_V5: &str = "
+-- Agent jobs. Rows are the queue: the runner picks up `queued` jobs, oldest first.
+CREATE TABLE IF NOT EXISTS jobs (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind             TEXT NOT NULL,           -- ask
+    project_id       TEXT NOT NULL,
+    agent_id         TEXT NOT NULL,
+    chat_jid         TEXT,                    -- chat the question is about; its reply becomes a draft there
+    requested_by     TEXT NOT NULL,           -- ui | auto | whatsapp:<jid>
+    notify_jid       TEXT,                    -- where the result is sent on WhatsApp (owner's self-chat)
+    question         TEXT NOT NULL,
+    parent_id        INTEGER,                 -- follow-up of this job (same agent session)
+    thread_id        INTEGER,                 -- first job of the conversation with the agent
+    session_id       TEXT,                    -- agent CLI session / thread / conversation id
+    worktree         TEXT,
+    status           TEXT NOT NULL,           -- queued | running | done | failed | cancelled
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    reply            TEXT,                    -- answer for the person who asked
+    notes            TEXT,                    -- private notes for the owner
+    error            TEXT,
+    draft_id         INTEGER,
+    created_at       INTEGER NOT NULL,
+    started_at       INTEGER,
+    finished_at      INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, id);
+CREATE INDEX IF NOT EXISTS idx_jobs_chat ON jobs(chat_jid, id DESC);
+
+-- Progress of a job: tool calls, text, process output, for the UI.
+CREATE TABLE IF NOT EXISTS job_events (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id  INTEGER NOT NULL,
+    ts      INTEGER NOT NULL,
+    kind    TEXT NOT NULL,                    -- info | tool | text | stderr | error
+    text    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_job_events_job ON job_events(job_id, id);
 ";
 
 const SCHEMA_V3: &str = "
@@ -223,6 +262,9 @@ impl Db {
         }
         if version < 4 {
             conn.execute_batch(&format!("BEGIN; {SCHEMA_V4} PRAGMA user_version = 4; COMMIT;"))?;
+        }
+        if version < 5 {
+            conn.execute_batch(&format!("BEGIN; {SCHEMA_V5} PRAGMA user_version = 5; COMMIT;"))?;
         }
         // Only when something changed: writing user_version is a commit that bumps every other
         // connection's `data_version`, which the web UI reads as "the database changed".
@@ -617,6 +659,151 @@ impl Db {
         Ok(self.conn.query_row("PRAGMA data_version", [], |r| r.get(0))?)
     }
 
+    // ---- agent jobs --------------------------------------------------------------------
+
+    /// Queue a job. A follow-up (`parent`) inherits the parent's thread and session.
+    pub fn insert_job(&mut self, j: &NewJob) -> Result<i64> {
+        let (thread, session) = match j.parent_id {
+            Some(p) => {
+                let parent = self.job(p)?.with_context(|| format!("unknown job #{p}"))?;
+                (Some(parent.thread_id.unwrap_or(parent.id)), parent.session_id)
+            }
+            None => (None, None),
+        };
+        self.conn.execute(
+            "INSERT INTO jobs (kind, project_id, agent_id, chat_jid, requested_by, notify_jid, question,
+                               parent_id, thread_id, session_id, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'queued', ?11)",
+            params![
+                j.kind,
+                j.project_id,
+                j.agent_id,
+                j.chat_jid,
+                j.requested_by,
+                j.notify_jid,
+                j.question,
+                j.parent_id,
+                thread,
+                session,
+                now_secs()
+            ],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        if thread.is_none() {
+            self.conn.execute("UPDATE jobs SET thread_id = id WHERE id = ?1", params![id])?;
+        }
+        Ok(id)
+    }
+
+    pub fn job(&self, id: i64) -> Result<Option<JobRow>> {
+        Ok(self
+            .conn
+            .query_row(&format!("SELECT {JOB_COLUMNS} FROM jobs WHERE id = ?1"), params![id], job_row)
+            .optional()?)
+    }
+
+    /// Newest jobs first; only those about `chat_jid` when given.
+    pub fn jobs(&self, chat_jid: Option<&str>, limit: usize) -> Result<Vec<JobRow>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {JOB_COLUMNS} FROM jobs WHERE ?1 IS NULL OR chat_jid = ?1 ORDER BY id DESC LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(params![chat_jid, limit as i64], job_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Claim the oldest queued job: it becomes `running`.
+    pub fn claim_next_job(&mut self) -> Result<Option<JobRow>> {
+        let tx = self.conn.transaction()?;
+        let id: Option<i64> = tx
+            .query_row("SELECT id FROM jobs WHERE status = 'queued' ORDER BY id LIMIT 1", [], |r| r.get(0))
+            .optional()?;
+        let Some(id) = id else { return Ok(None) };
+        tx.execute("UPDATE jobs SET status = 'running', started_at = ?2 WHERE id = ?1", params![id, now_secs()])?;
+        tx.commit()?;
+        self.job(id)
+    }
+
+    /// Jobs left `running` by a pilot that stopped: mark them failed. Returns them.
+    pub fn fail_interrupted_jobs(&mut self) -> Result<Vec<JobRow>> {
+        let mut stmt = self.conn.prepare(&format!("SELECT {JOB_COLUMNS} FROM jobs WHERE status = 'running'"))?;
+        let rows: Vec<JobRow> = stmt.query_map([], job_row)?.collect::<std::result::Result<_, _>>()?;
+        drop(stmt);
+        self.conn.execute(
+            "UPDATE jobs SET status = 'failed', error = 'interrupted: the pilot stopped while the job ran',
+                             finished_at = ?1 WHERE status = 'running'",
+            params![now_secs()],
+        )?;
+        Ok(rows)
+    }
+
+    pub fn set_job_worktree(&mut self, id: i64, worktree: &str) -> Result<()> {
+        self.conn.execute("UPDATE jobs SET worktree = ?2 WHERE id = ?1", params![id, worktree])?;
+        Ok(())
+    }
+
+    pub fn set_job_session(&mut self, id: i64, session: &str) -> Result<()> {
+        self.conn
+            .execute("UPDATE jobs SET session_id = ?2 WHERE id = ?1 AND session_id IS NOT ?2", params![id, session])?;
+        Ok(())
+    }
+
+    /// Record the end of a job. `status`: done | failed | cancelled.
+    pub fn finish_job(&mut self, id: i64, status: &str, out: &JobOutcome) -> Result<()> {
+        self.conn.execute(
+            "UPDATE jobs SET status = ?2, reply = ?3, notes = ?4, error = ?5, draft_id = ?6, finished_at = ?7
+             WHERE id = ?1",
+            params![id, status, out.reply, out.notes, out.error, out.draft_id, now_secs()],
+        )?;
+        Ok(())
+    }
+
+    /// Ask a job to stop: a queued job is cancelled now, a running one by its runner.
+    /// Returns `false` when the job is already finished or unknown.
+    pub fn request_cancel(&mut self, id: i64) -> Result<bool> {
+        let queued = self.conn.execute(
+            "UPDATE jobs SET status = 'cancelled', error = 'cancelled before it started', finished_at = ?2
+             WHERE id = ?1 AND status = 'queued'",
+            params![id, now_secs()],
+        )?;
+        let running = self
+            .conn
+            .execute("UPDATE jobs SET cancel_requested = 1 WHERE id = ?1 AND status = 'running'", params![id])?;
+        Ok(queued + running > 0)
+    }
+
+    pub fn cancel_requested(&self, id: i64) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT cancel_requested FROM jobs WHERE id = ?1", params![id], |r| r.get(0))?)
+    }
+
+    /// Whether a job about `chat_jid` is queued or running.
+    pub fn active_job_for_chat(&self, chat_jid: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE chat_jid = ?1 AND status IN ('queued', 'running'))",
+            params![chat_jid],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn add_job_event(&mut self, job_id: i64, kind: &str, text: &str) -> Result<()> {
+        let text: String = text.chars().take(4000).collect();
+        self.conn.execute(
+            "INSERT INTO job_events (job_id, ts, kind, text) VALUES (?1, ?2, ?3, ?4)",
+            params![job_id, now_secs(), kind, text],
+        )?;
+        Ok(())
+    }
+
+    /// Events of a job with id greater than `after`, oldest first.
+    pub fn job_events(&self, job_id: i64, after: i64, limit: usize) -> Result<Vec<JobEvent>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, ts, kind, text FROM job_events WHERE job_id = ?1 AND id > ?2 ORDER BY id LIMIT ?3")?;
+        let rows = stmt.query_map(params![job_id, after, limit as i64], |r| {
+            Ok(JobEvent { id: r.get(0)?, ts: r.get(1)?, kind: r.get(2)?, text: r.get(3)? })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     // ---- drafts ------------------------------------------------------------------------
 
     /// Store a new pending draft; older pending drafts of the chat become `superseded`.
@@ -931,6 +1118,88 @@ fn draft_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DraftRow> {
         instruction: r.get(5)?,
         status: r.get(6)?,
         created_at: r.get(7)?,
+    })
+}
+
+/// A job to queue.
+#[derive(Debug, Clone, Default)]
+pub struct NewJob {
+    pub kind: String,
+    pub project_id: String,
+    pub agent_id: String,
+    pub chat_jid: Option<String>,
+    pub requested_by: String,
+    pub notify_jid: Option<String>,
+    pub question: String,
+    pub parent_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobRow {
+    pub id: i64,
+    pub kind: String,
+    pub project_id: String,
+    pub agent_id: String,
+    pub chat_jid: Option<String>,
+    pub requested_by: String,
+    pub notify_jid: Option<String>,
+    pub question: String,
+    pub parent_id: Option<i64>,
+    pub thread_id: Option<i64>,
+    pub session_id: Option<String>,
+    pub worktree: Option<String>,
+    pub status: String,
+    pub reply: Option<String>,
+    pub notes: Option<String>,
+    pub error: Option<String>,
+    pub draft_id: Option<i64>,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+}
+
+/// How a job ended, for [`Db::finish_job`].
+#[derive(Debug, Clone, Default)]
+pub struct JobOutcome {
+    pub reply: Option<String>,
+    pub notes: Option<String>,
+    pub error: Option<String>,
+    pub draft_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobEvent {
+    pub id: i64,
+    pub ts: i64,
+    pub kind: String,
+    pub text: String,
+}
+
+const JOB_COLUMNS: &str = "id, kind, project_id, agent_id, chat_jid, requested_by, notify_jid, question, parent_id,
+    thread_id, session_id, worktree, status, reply, notes, error, draft_id, created_at, started_at, finished_at";
+
+fn job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
+    Ok(JobRow {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        project_id: r.get(2)?,
+        agent_id: r.get(3)?,
+        chat_jid: r.get(4)?,
+        requested_by: r.get(5)?,
+        notify_jid: r.get(6)?,
+        question: r.get(7)?,
+        parent_id: r.get(8)?,
+        thread_id: r.get(9)?,
+        session_id: r.get(10)?,
+        worktree: r.get(11)?,
+        status: r.get(12)?,
+        reply: r.get(13)?,
+        notes: r.get(14)?,
+        error: r.get(15)?,
+        draft_id: r.get(16)?,
+        created_at: r.get(17)?,
+        started_at: r.get(18)?,
+        finished_at: r.get(19)?,
     })
 }
 

@@ -2,14 +2,16 @@
 //!
 //! Design: `docs/plans/2026-12-07-whatsrust-pilot-design.md`. Mirrors the conversation
 //! history into `pilot.db` and triages chats (project, summary, intent) with an
-//! OpenAI-compatible LLM. Serves the web UI on `pilot.bind`. Agent jobs come in later phases.
+//! OpenAI-compatible LLM. Serves the web UI on `pilot.bind`. Runs `/ask` agent jobs.
 
+mod agents;
 mod assist;
 mod commands;
 mod config;
 mod db;
 mod http;
 mod ingest;
+mod jobs;
 mod llm;
 mod triage;
 mod web;
@@ -268,6 +270,10 @@ fn real_main() -> Result<()> {
                     "no LLM API key found; triage will only apply project rules"
                 );
             }
+            jobs::spawn_runner(
+                handle.clone(),
+                DaemonClient::new(&cfg.pilot.whatsrust_url, cfg.whatsrust_token()).ok(),
+            )?;
             web::Web::new(handle.clone())?.spawn()?;
             let commands = commands::spawn_worker(
                 handle.clone(),

@@ -80,7 +80,7 @@ pub fn draft_reply(
 }
 
 /// Messages as an untrusted transcript block, oldest first.
-fn transcript(msgs: &[Message], names: &HashMap<String, String>) -> String {
+pub(crate) fn transcript(msgs: &[Message], names: &HashMap<String, String>) -> String {
     let mut out = String::from("<<<TRANSCRIPT\n");
     for m in msgs {
         let who = if m.from_me {
@@ -166,7 +166,7 @@ pub fn recap(db: &mut Db, cfg: &Config, llm: &dyn Llm, chat_jid: &str, since_ts:
     Ok(Recap { text, open_items, messages: msgs.len(), total })
 }
 
-fn sanitize(s: &str) -> String {
+pub(crate) fn sanitize(s: &str) -> String {
     s.replace("<<<", "‹‹‹").replace(">>>", "›››")
 }
 

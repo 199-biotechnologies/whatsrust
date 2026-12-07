@@ -35,6 +35,8 @@ pub struct Config {
     pub projects: Vec<Project>,
     #[serde(default)]
     pub agents: Vec<Agent>,
+    #[serde(default)]
+    pub jobs: JobsSection,
     /// Folder of the config file; `.env` is looked up here (then in the working directory).
     #[serde(skip)]
     pub base_dir: PathBuf,
@@ -256,6 +258,41 @@ pub struct Agent {
     pub api_key_env: Option<String>,
 }
 
+/// Agent jobs (`/ask`): where their throwaway git worktrees live and how many run at once.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobsSection {
+    /// Folder for job worktrees. Must be outside every project's working copy. Default: a
+    /// `whatsrust-pilot-jobs` folder in the system temp directory.
+    #[serde(default)]
+    pub worktree_dir: Option<PathBuf>,
+    /// Jobs running at the same time; the rest wait in the queue.
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent: usize,
+    /// Time limit of a read-only `/ask` job (also capped by the agent's `timeout_secs`).
+    #[serde(default = "default_ask_timeout")]
+    pub ask_timeout_secs: u64,
+}
+
+impl Default for JobsSection {
+    fn default() -> Self {
+        Self { worktree_dir: None, max_concurrent: default_max_concurrent(), ask_timeout_secs: default_ask_timeout() }
+    }
+}
+
+impl JobsSection {
+    pub fn worktree_dir(&self) -> PathBuf {
+        self.worktree_dir.clone().unwrap_or_else(|| std::env::temp_dir().join("whatsrust-pilot-jobs"))
+    }
+}
+
+fn default_max_concurrent() -> usize {
+    2
+}
+fn default_ask_timeout() -> u64 {
+    600
+}
+
 fn default_whatsrust_url() -> String {
     "http://127.0.0.1:7270".into()
 }
@@ -332,6 +369,9 @@ impl Config {
         if cfg.pilot.db.is_relative() {
             cfg.pilot.db = base.join(&cfg.pilot.db);
         }
+        if let Some(dir) = cfg.jobs.worktree_dir.as_mut().filter(|d| d.is_relative()) {
+            *dir = base.join(&*dir);
+        }
         cfg.base_dir = base.to_path_buf();
         cfg.validate_paths()?;
         Ok(cfg)
@@ -346,6 +386,13 @@ impl Config {
 
     fn validate(&self) -> Result<()> {
         let mut errors = Vec::new();
+
+        if !(1..=8).contains(&self.jobs.max_concurrent) {
+            errors.push(format!("jobs.max_concurrent must be 1-8 (got {})", self.jobs.max_concurrent));
+        }
+        if !(30..=7200).contains(&self.jobs.ask_timeout_secs) {
+            errors.push(format!("jobs.ask_timeout_secs must be 30-7200 (got {})", self.jobs.ask_timeout_secs));
+        }
 
         if !self.pilot.whatsrust_url.starts_with("http://") {
             errors.push(format!("pilot.whatsrust_url must start with http:// (got {:?})", self.pilot.whatsrust_url));
@@ -474,6 +521,23 @@ impl Config {
             if !p.workdir.is_dir() {
                 errors.push(format!("projects {:?}: workdir {} does not exist", p.id, p.workdir.display()));
                 continue;
+            }
+            if p.agent.is_some() && !p.workdir.join(".git").exists() {
+                errors.push(format!(
+                    "projects {:?}: agent jobs run in git worktrees, but {} is not a git repository",
+                    p.id,
+                    p.workdir.display()
+                ));
+            }
+            let jobs = self.jobs.worktree_dir();
+            let inside = jobs.starts_with(&p.workdir)
+                || matches!((jobs.canonicalize(), p.workdir.canonicalize()), (Ok(j), Ok(w)) if j.starts_with(&w));
+            if inside {
+                errors.push(format!(
+                    "jobs.worktree_dir {} is inside project {:?}; put it outside every working copy",
+                    jobs.display(),
+                    p.id
+                ));
             }
             if p.pr.enabled && !p.workdir.join(".git").exists() {
                 errors.push(format!(
