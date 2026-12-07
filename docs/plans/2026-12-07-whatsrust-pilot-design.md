@@ -60,6 +60,8 @@ Bridge additions considered in phase 1 and **not needed**:
 
 Known gap: chats addressed by `@lid` on some messages and by phone JID on others are stored as separate chats for now; merging them is a phase 2 task.
 
+Known gap (found in live testing): edits from current WhatsApp clients arrive as `secret_encrypted_message` (`secret_enc_type` MESSAGE_EDIT = 2), encrypted with the original message's `messageSecret`. The bridge cannot decrypt them yet, so edited messages keep their original text. Upstream wa-rs stores message secrets (`MsgSecretStore`), so this is planned together with the wa-rs upgrade rather than hand-rolled now. The bridge does parse plain `protocol_message` MESSAGE_EDIT (14) and the legacy `edited_message` wrapper.
+
 The wa-rs upgrade to `jlucaso1/whatsapp-rust` is evaluated separately (`docs/plans/2026-12-07-wa-rs-upgrade-eval.md`). Upstream now has native labels and on-demand history sync, which could replace our vendored patch later. It does not block this design.
 
 ## Configuration: `pilot.toml`
