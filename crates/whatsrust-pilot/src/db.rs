@@ -1,16 +1,15 @@
 //! `pilot.db`: the pilot's own SQLite store, separate from the bridge's `whatsapp.db`.
 //!
-//! Phase 1 holds a mirror of the conversation history and the chat list. Later phases add
-//! summaries, drafts, jobs and the audit log through further migrations.
+//! v1 mirrors the conversation history and the chat list. v2 adds triage state on chats,
+//! versioned summaries, daily LLM usage and `@lid` ↔ phone aliases. Later phases add drafts,
+//! jobs and the audit log through further migrations.
 
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
-use rusqlite::{params, Connection};
-#[cfg(test)]
-use rusqlite::OptionalExtension;
+use rusqlite::{params, Connection, OptionalExtension};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS messages (
@@ -47,6 +46,45 @@ CREATE INDEX IF NOT EXISTS idx_chats_last ON chats(last_message_at DESC);
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+";
+
+const SCHEMA_V2: &str = "
+ALTER TABLE chats ADD COLUMN suggested_project_id TEXT;   -- AI guess below the confidence threshold
+ALTER TABLE chats ADD COLUMN suggested_confidence REAL;
+ALTER TABLE chats ADD COLUMN intent TEXT;                 -- none | needs_reply | question_about_project | request_change
+ALTER TABLE chats ADD COLUMN last_triaged_at INTEGER;     -- wall clock of the last triage
+ALTER TABLE chats ADD COLUMN last_triaged_ts INTEGER;     -- newest message timestamp that triage saw
+
+CREATE TABLE IF NOT EXISTS summaries (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_jid            TEXT NOT NULL,
+    full                INTEGER NOT NULL,        -- 1 = from scratch, 0 = incremental update
+    last_message_id     TEXT,
+    last_message_ts     INTEGER NOT NULL,
+    covered             INTEGER NOT NULL,        -- messages given to the model for this version
+    since_full          INTEGER NOT NULL,        -- messages folded in since the last full summary
+    text                TEXT NOT NULL,
+    open_items          TEXT NOT NULL DEFAULT '[]',  -- JSON array of {kind, text}
+    intent              TEXT,
+    model               TEXT NOT NULL,
+    created_at          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_summaries_chat ON summaries(chat_jid, id DESC);
+
+CREATE TABLE IF NOT EXISTS llm_usage (
+    day                 TEXT PRIMARY KEY,        -- UTC date, YYYY-MM-DD
+    calls               INTEGER NOT NULL DEFAULT 0,
+    prompt_tokens       INTEGER NOT NULL DEFAULT 0,
+    completion_tokens   INTEGER NOT NULL DEFAULT 0,
+    usd                 REAL NOT NULL DEFAULT 0
+);
+
+-- The same person seen as `<n>@lid` and as `<phone>@s.whatsapp.net`.
+CREATE TABLE IF NOT EXISTS jid_aliases (
+    alias       TEXT PRIMARY KEY,
+    canonical   TEXT NOT NULL,
+    learned_at  INTEGER NOT NULL
 );
 ";
 
@@ -117,6 +155,9 @@ impl Db {
         }
         if version < 1 {
             conn.execute_batch(SCHEMA_V1)?;
+        }
+        if version < 2 {
+            conn.execute_batch(&format!("BEGIN; {SCHEMA_V2} PRAGMA user_version = 2; COMMIT;"))?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Self { conn })
@@ -288,6 +329,386 @@ impl Db {
             .query_row("SELECT COUNT(*) FROM chats WHERE last_message_at > 0", [], |r| r.get(0))?;
         Ok((messages, chats, from_me))
     }
+
+    // ---- triage state -------------------------------------------------------------------
+
+    pub fn chat(&self, chat_jid: &str) -> Result<Option<ChatRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {CHAT_COLUMNS} FROM chats WHERE chat_jid = ?1"),
+                params![chat_jid],
+                chat_row,
+            )
+            .optional()?)
+    }
+
+    /// Chats with activity after `since_ts`, newest first, with their latest summary.
+    pub fn inbox(&self, since_ts: i64, limit: usize) -> Result<Vec<(ChatRow, Option<SummaryRow>)>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {CHAT_COLUMNS} FROM chats
+             WHERE last_message_at > ?1 ORDER BY last_message_at DESC LIMIT ?2"
+        ))?;
+        let chats = stmt
+            .query_map(params![since_ts, limit as i64], chat_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        chats
+            .into_iter()
+            .map(|c| {
+                let s = self.latest_summary(&c.chat_jid)?;
+                Ok((c, s))
+            })
+            .collect()
+    }
+
+    /// Chats active after `since_ts` that have messages triage has not seen yet.
+    pub fn chats_to_triage(&self, since_ts: i64) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT chat_jid FROM chats
+             WHERE last_message_at > ?1
+               AND (last_triaged_ts IS NULL OR last_triaged_ts < last_message_at)
+             ORDER BY last_message_at DESC",
+        )?;
+        let rows = stmt.query_map(params![since_ts], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Set (or clear, with `None`) a chat's project. Clearing also clears the source, so the
+    /// classifier may assign it again.
+    pub fn set_project(
+        &mut self,
+        chat_jid: &str,
+        project_id: Option<&str>,
+        source: ProjectSource,
+        confidence: Option<f64>,
+    ) -> Result<()> {
+        touch_chat(&self.conn, chat_jid, None, 0, None)?;
+        let source = project_id.map(|_| source.as_str());
+        self.conn.execute(
+            "UPDATE chats SET project_id = ?2, project_source = ?3, project_confidence = ?4,
+                              suggested_project_id = CASE WHEN ?2 IS NULL THEN suggested_project_id END,
+                              suggested_confidence = CASE WHEN ?2 IS NULL THEN suggested_confidence END,
+                              updated_at = ?5
+             WHERE chat_jid = ?1",
+            params![chat_jid, project_id, source, confidence, now_secs()],
+        )?;
+        Ok(())
+    }
+
+    /// Record the classifier's below-threshold guess.
+    pub fn set_suggestion(&mut self, chat_jid: &str, project_id: Option<&str>, confidence: Option<f64>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE chats SET suggested_project_id = ?2, suggested_confidence = ?3 WHERE chat_jid = ?1",
+            params![chat_jid, project_id, confidence],
+        )?;
+        Ok(())
+    }
+
+    /// Mark a chat as triaged up to `last_ts`, with the detected intent (kept if `None`).
+    pub fn finish_triage(&mut self, chat_jid: &str, intent: Option<&str>, last_ts: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE chats SET intent = COALESCE(?2, intent), last_triaged_at = ?3,
+                              last_triaged_ts = MAX(COALESCE(last_triaged_ts, 0), ?4)
+             WHERE chat_jid = ?1",
+            params![chat_jid, intent, now_secs(), last_ts],
+        )?;
+        Ok(())
+    }
+
+    /// Messages of a chat newer than `after_ts`: the newest `limit` (oldest first) and the
+    /// total count.
+    pub fn messages_after(&self, chat_jid: &str, after_ts: i64, limit: usize) -> Result<(Vec<Message>, i64)> {
+        let total: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE chat_jid = ?1 AND timestamp > ?2",
+            params![chat_jid, after_ts],
+            |r| r.get(0),
+        )?;
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM (
+                 SELECT message_id, chat_jid, sender_jid, sender_name, from_me, kind,
+                        CASE WHEN revoked = 1 THEN '[deleted]' ELSE text END, media_path, timestamp, rowid
+                 FROM messages WHERE chat_jid = ?1 AND timestamp > ?2
+                 ORDER BY timestamp DESC, rowid DESC LIMIT ?3
+             ) ORDER BY timestamp ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![chat_jid, after_ts, limit as i64], message_row)?;
+        Ok((rows.collect::<std::result::Result<_, _>>()?, total))
+    }
+
+    /// Display names for the senders of a chat: their latest push name in any chat, else the
+    /// name of their DM chat.
+    pub fn sender_names(&self, chat_jid: &str) -> Result<std::collections::HashMap<String, String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.sender_jid,
+                    COALESCE((SELECT n.sender_name FROM messages n
+                              WHERE n.sender_jid = s.sender_jid AND n.sender_name IS NOT NULL
+                              ORDER BY n.timestamp DESC LIMIT 1),
+                             (SELECT c.name FROM chats c WHERE c.chat_jid = s.sender_jid))
+             FROM (SELECT DISTINCT sender_jid FROM messages WHERE chat_jid = ?1) s",
+        )?;
+        let rows = stmt.query_map(params![chat_jid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
+        let mut names = std::collections::HashMap::new();
+        for row in rows {
+            if let (jid, Some(name)) = row? {
+                names.insert(jid, name);
+            }
+        }
+        Ok(names)
+    }
+
+    pub fn latest_summary(&self, chat_jid: &str) -> Result<Option<SummaryRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, chat_jid, full, last_message_id, last_message_ts, covered, since_full, text,
+                        open_items, intent, model, created_at
+                 FROM summaries WHERE chat_jid = ?1 ORDER BY id DESC LIMIT 1",
+                params![chat_jid],
+                |r| {
+                    Ok(SummaryRow {
+                        id: r.get(0)?,
+                        chat_jid: r.get(1)?,
+                        full: r.get(2)?,
+                        last_message_id: r.get(3)?,
+                        last_message_ts: r.get(4)?,
+                        covered: r.get(5)?,
+                        since_full: r.get(6)?,
+                        text: r.get(7)?,
+                        open_items: r.get(8)?,
+                        intent: r.get(9)?,
+                        model: r.get(10)?,
+                        created_at: r.get(11)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn insert_summary(&mut self, s: &SummaryRow) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO summaries (chat_jid, full, last_message_id, last_message_ts, covered, since_full, text,
+                                    open_items, intent, model, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                s.chat_jid,
+                s.full,
+                s.last_message_id,
+                s.last_message_ts,
+                s.covered,
+                s.since_full,
+                s.text,
+                s.open_items,
+                s.intent,
+                s.model,
+                now_secs()
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    // ---- LLM usage ----------------------------------------------------------------------
+
+    pub fn record_usage(&mut self, day: &str, prompt_tokens: u64, completion_tokens: u64, usd: f64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO llm_usage (day, calls, prompt_tokens, completion_tokens, usd) VALUES (?1, 1, ?2, ?3, ?4)
+             ON CONFLICT(day) DO UPDATE SET calls = calls + 1,
+                 prompt_tokens = prompt_tokens + excluded.prompt_tokens,
+                 completion_tokens = completion_tokens + excluded.completion_tokens,
+                 usd = usd + excluded.usd",
+            params![day, prompt_tokens as i64, completion_tokens as i64, usd],
+        )?;
+        Ok(())
+    }
+
+    /// Usage for the most recent `days` days that have any, newest first.
+    pub fn usage(&self, days: usize) -> Result<Vec<UsageRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT day, calls, prompt_tokens, completion_tokens, usd FROM llm_usage ORDER BY day DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![days as i64], |r| {
+            Ok(UsageRow {
+                day: r.get(0)?,
+                calls: r.get(1)?,
+                prompt_tokens: r.get(2)?,
+                completion_tokens: r.get(3)?,
+                usd: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn usage_on(&self, day: &str) -> Result<UsageRow> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT day, calls, prompt_tokens, completion_tokens, usd FROM llm_usage WHERE day = ?1",
+                params![day],
+                |r| {
+                    Ok(UsageRow {
+                        day: r.get(0)?,
+                        calls: r.get(1)?,
+                        prompt_tokens: r.get(2)?,
+                        completion_tokens: r.get(3)?,
+                        usd: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?
+            .unwrap_or(UsageRow { day: day.to_string(), ..Default::default() }))
+    }
+
+    // ---- @lid ↔ phone aliases -----------------------------------------------------------
+
+    /// The canonical JID for `jid` (the phone JID when an alias is known).
+    pub fn canonical(&self, jid: &str) -> Result<String> {
+        Ok(self
+            .conn
+            .query_row("SELECT canonical FROM jid_aliases WHERE alias = ?1", params![jid], |r| r.get(0))
+            .optional()?
+            .unwrap_or_else(|| jid.to_string()))
+    }
+
+    /// Learn that `alias` (an `@lid` JID) is the same user as `canonical` (a phone JID) and
+    /// merge everything stored under the alias into the canonical JID. Returns `true` when
+    /// the alias is new.
+    pub fn add_alias(&mut self, alias: &str, canonical: &str) -> Result<bool> {
+        if alias == canonical {
+            return Ok(false);
+        }
+        let tx = self.conn.transaction()?;
+        let added = tx.execute(
+            "INSERT OR IGNORE INTO jid_aliases (alias, canonical, learned_at) VALUES (?1, ?2, ?3)",
+            params![alias, canonical, now_secs()],
+        )? > 0;
+        if added {
+            tx.execute("UPDATE messages SET chat_jid = ?2 WHERE chat_jid = ?1", params![alias, canonical])?;
+            tx.execute("UPDATE messages SET sender_jid = ?2 WHERE sender_jid = ?1", params![alias, canonical])?;
+            tx.execute("UPDATE summaries SET chat_jid = ?2 WHERE chat_jid = ?1", params![alias, canonical])?;
+            // Fold the alias chat into the canonical one; the canonical side wins where both
+            // have a value. Triage runs again over the merged history.
+            tx.execute(
+                "INSERT INTO chats (chat_jid, name, is_group, last_message_at, last_message_id, project_id,
+                                    project_source, project_confidence, intent, updated_at)
+                 SELECT ?2, name, is_group, last_message_at, last_message_id, project_id, project_source,
+                        project_confidence, intent, ?3
+                 FROM chats WHERE chat_jid = ?1
+                 ON CONFLICT(chat_jid) DO UPDATE SET
+                     name = COALESCE(chats.name, excluded.name),
+                     last_message_id = CASE WHEN excluded.last_message_at > chats.last_message_at
+                                            THEN excluded.last_message_id ELSE chats.last_message_id END,
+                     last_message_at = MAX(chats.last_message_at, excluded.last_message_at),
+                     project_source = CASE WHEN chats.project_id IS NULL THEN excluded.project_source
+                                           ELSE chats.project_source END,
+                     project_confidence = CASE WHEN chats.project_id IS NULL THEN excluded.project_confidence
+                                               ELSE chats.project_confidence END,
+                     project_id = COALESCE(chats.project_id, excluded.project_id),
+                     intent = COALESCE(chats.intent, excluded.intent),
+                     last_triaged_ts = NULL,
+                     updated_at = excluded.updated_at",
+                params![alias, canonical, now_secs()],
+            )?;
+            tx.execute("DELETE FROM chats WHERE chat_jid = ?1", params![alias])?;
+        }
+        tx.commit()?;
+        Ok(added)
+    }
+}
+
+/// Where a chat's project came from. Manual beats everything; the classifier never
+/// overwrites `Manual`, `Config` or `Label`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectSource {
+    Manual,
+    Config,
+    Label,
+    Ai,
+}
+
+impl ProjectSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProjectSource::Manual => "manual",
+            ProjectSource::Config => "config",
+            ProjectSource::Label => "label",
+            ProjectSource::Ai => "ai",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatRow {
+    pub chat_jid: String,
+    pub name: Option<String>,
+    pub is_group: bool,
+    pub last_message_at: i64,
+    pub project_id: Option<String>,
+    pub project_source: Option<String>,
+    pub project_confidence: Option<f64>,
+    pub suggested_project_id: Option<String>,
+    pub suggested_confidence: Option<f64>,
+    pub intent: Option<String>,
+    pub last_triaged_at: Option<i64>,
+    pub last_triaged_ts: Option<i64>,
+}
+
+const CHAT_COLUMNS: &str = "chat_jid, name, is_group, last_message_at, project_id, project_source,
+    project_confidence, suggested_project_id, suggested_confidence, intent, last_triaged_at, last_triaged_ts";
+
+fn chat_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChatRow> {
+    Ok(ChatRow {
+        chat_jid: r.get(0)?,
+        name: r.get(1)?,
+        is_group: r.get(2)?,
+        last_message_at: r.get(3)?,
+        project_id: r.get(4)?,
+        project_source: r.get(5)?,
+        project_confidence: r.get(6)?,
+        suggested_project_id: r.get(7)?,
+        suggested_confidence: r.get(8)?,
+        intent: r.get(9)?,
+        last_triaged_at: r.get(10)?,
+        last_triaged_ts: r.get(11)?,
+    })
+}
+
+fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
+    Ok(Message {
+        message_id: r.get(0)?,
+        chat_jid: r.get(1)?,
+        sender_jid: r.get(2)?,
+        sender_name: r.get(3)?,
+        from_me: r.get(4)?,
+        kind: r.get(5)?,
+        text: r.get(6)?,
+        media_path: r.get(7)?,
+        timestamp: r.get(8)?,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SummaryRow {
+    pub id: i64,
+    pub chat_jid: String,
+    pub full: bool,
+    pub last_message_id: Option<String>,
+    pub last_message_ts: i64,
+    pub covered: i64,
+    pub since_full: i64,
+    pub text: String,
+    /// JSON array of `{ "kind": "question" | "promise" | "deadline" | "todo", "text": "..." }`.
+    pub open_items: String,
+    pub intent: Option<String>,
+    pub model: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UsageRow {
+    pub day: String,
+    pub calls: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub usd: f64,
 }
 
 /// Create the chat row if missing; advance `last_message_*` only when `ts` is newer;
@@ -372,5 +793,109 @@ mod tests {
         let chats = db.list_chats(10).unwrap();
         assert_eq!(chats.len(), 1, "a named chat with no messages is not listed");
         assert_eq!(chats[0].name.as_deref(), Some("Alice"));
+    }
+
+    #[test]
+    fn alias_merges_lid_chat_into_phone_chat() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut a = msg("A", "77@lid", 100);
+        a.sender_jid = "77@lid".into();
+        db.insert_message(&a, Source::Backfill).unwrap();
+        db.set_chat_name("77@lid", "Bob").unwrap();
+        db.set_project("77@lid", Some("shop"), ProjectSource::Ai, Some(0.9)).unwrap();
+        db.insert_message(&msg("B", "5511@s.whatsapp.net", 200), Source::Live).unwrap();
+        db.finish_triage("5511@s.whatsapp.net", Some("none"), 200).unwrap();
+
+        assert!(db.add_alias("77@lid", "5511@s.whatsapp.net").unwrap());
+        assert!(!db.add_alias("77@lid", "5511@s.whatsapp.net").unwrap(), "second time is a no-op");
+        assert_eq!(db.canonical("77@lid").unwrap(), "5511@s.whatsapp.net");
+        assert_eq!(db.canonical("other@lid").unwrap(), "other@lid");
+
+        assert!(db.chat("77@lid").unwrap().is_none());
+        let c = db.chat("5511@s.whatsapp.net").unwrap().unwrap();
+        assert_eq!(c.name.as_deref(), Some("Bob"));
+        assert_eq!(c.project_id.as_deref(), Some("shop"));
+        assert_eq!(c.last_message_at, 200);
+        assert_eq!(c.last_triaged_ts, None, "merged chat is triaged again");
+        let (m, _, _) = db.message("A").unwrap().unwrap();
+        assert_eq!((m.chat_jid.as_str(), m.sender_jid.as_str()), ("5511@s.whatsapp.net", "5511@s.whatsapp.net"));
+    }
+
+    #[test]
+    fn triage_state_summaries_and_usage() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.insert_message(&msg("A", "c@s.whatsapp.net", 100), Source::Live).unwrap();
+        db.insert_message(&msg("B", "c@s.whatsapp.net", 150), Source::Live).unwrap();
+        db.apply_revoke("B").unwrap();
+        assert_eq!(db.chats_to_triage(0).unwrap(), vec!["c@s.whatsapp.net".to_string()]);
+
+        let (msgs, total) = db.messages_after("c@s.whatsapp.net", 100, 10).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(msgs[0].text.as_deref(), Some("[deleted]"));
+
+        db.set_project("c@s.whatsapp.net", Some("p"), ProjectSource::Manual, None).unwrap();
+        db.set_suggestion("c@s.whatsapp.net", Some("q"), Some(0.4)).unwrap();
+        db.finish_triage("c@s.whatsapp.net", Some("needs_reply"), 150).unwrap();
+        assert!(db.chats_to_triage(0).unwrap().is_empty());
+        let c = db.chat("c@s.whatsapp.net").unwrap().unwrap();
+        assert_eq!(c.project_source.as_deref(), Some("manual"));
+        assert_eq!(c.intent.as_deref(), Some("needs_reply"));
+        db.set_project("c@s.whatsapp.net", None, ProjectSource::Manual, None).unwrap();
+        let c = db.chat("c@s.whatsapp.net").unwrap().unwrap();
+        assert_eq!((c.project_id, c.project_source), (None, None));
+        assert_eq!(c.suggested_project_id.as_deref(), Some("q"));
+
+        let s = SummaryRow {
+            id: 0,
+            chat_jid: "c@s.whatsapp.net".into(),
+            full: true,
+            last_message_id: Some("B".into()),
+            last_message_ts: 150,
+            covered: 2,
+            since_full: 0,
+            text: "Talked.".into(),
+            open_items: "[]".into(),
+            intent: Some("needs_reply".into()),
+            model: "m".into(),
+            created_at: 0,
+        };
+        db.insert_summary(&s).unwrap();
+        db.insert_summary(&SummaryRow { text: "Newer.".into(), ..s }).unwrap();
+        assert_eq!(db.latest_summary("c@s.whatsapp.net").unwrap().unwrap().text, "Newer.");
+        let inbox = db.inbox(0, 10).unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert!(inbox[0].1.is_some());
+
+        db.record_usage("2026-12-07", 100, 20, 0.01).unwrap();
+        db.record_usage("2026-12-07", 50, 5, 0.0).unwrap();
+        let u = db.usage_on("2026-12-07").unwrap();
+        assert_eq!((u.calls, u.prompt_tokens, u.completion_tokens), (2, 150, 25));
+        assert_eq!(db.usage_on("2026-12-08").unwrap().calls, 0);
+    }
+
+    #[test]
+    fn sender_names_fall_back_to_dm_chat_name() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut m = msg("A", "g@g.us", 100);
+        m.sender_jid = "5511@s.whatsapp.net".into();
+        db.insert_message(&m, Source::Backfill).unwrap();
+        assert!(db.sender_names("g@g.us").unwrap().is_empty());
+        db.set_chat_name("5511@s.whatsapp.net", "Carol").unwrap();
+        assert_eq!(db.sender_names("g@g.us").unwrap()["5511@s.whatsapp.net"], "Carol");
+    }
+
+    #[test]
+    fn v1_database_migrates_to_v2() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn.execute(
+            "INSERT INTO chats (chat_jid, last_message_at, updated_at) VALUES ('c@s.whatsapp.net', 5, 0)",
+            [],
+        )
+        .unwrap();
+        let db = Db::init(conn).unwrap();
+        assert_eq!(db.chat("c@s.whatsapp.net").unwrap().unwrap().intent, None);
+        assert_eq!(db.chats_to_triage(0).unwrap().len(), 1);
     }
 }

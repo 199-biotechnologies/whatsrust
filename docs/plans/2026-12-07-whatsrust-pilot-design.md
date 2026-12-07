@@ -58,7 +58,11 @@ Bridge additions considered in phase 1 and **not needed**:
 - `GET /api/chats`: the pilot builds its chat list from `/api/history` (paged with `before`) plus `/api/groups` for group names and push names from live events for DM names.
 - A from-me flag: live `inbound` events already carry `is_from_me`; for history rows the pilot compares the sender with `pilot.owner_jids`.
 
-Known gap: chats addressed by `@lid` on some messages and by phone JID on others are stored as separate chats for now; merging them is a phase 2 task.
+`@lid` vs phone JIDs (phase 2): live events carry both `sender` (phone) and `sender_raw` (often `<n>@lid`). The pilot learns each `@lid` → phone pair into `jid_aliases`, merges the `@lid` chat (messages, summaries, project) into the phone chat, and canonicalizes later rows. A contact who never sends a live message keeps a separate `@lid` chat until they do.
+
+Known gap: DM names come only from push names on live events; history rows carry none, and the daemon has no contacts endpoint. Chats with no live message since the pilot started show only their JID. A read-only `GET /api/contacts` in the bridge would fix this; left out to keep the bridge unchanged.
+
+Known gap: rows that an older bridge build stored with a wrong sender (own messages under another number, group JID as sender) stay wrong in `whatsapp.db` and are mirrored as-is. They age out of the `backfill_days` window.
 
 Known gap (found in live testing): edits from current WhatsApp clients arrive as `secret_encrypted_message` (`secret_enc_type` MESSAGE_EDIT = 2), encrypted with the original message's `messageSecret`. The bridge cannot decrypt them yet, so edited messages keep their original text. Upstream wa-rs stores message secrets (`MsgSecretStore`), so this is planned together with the wa-rs upgrade rather than hand-rolled now. The bridge does parse plain `protocol_message` MESSAGE_EDIT (14) and the legacy `edited_message` wrapper.
 
@@ -241,7 +245,7 @@ Served by the pilot (static assets embedded in the binary, a small frontend with
 ## Phases
 
 1. **Reset and skeleton** *(done on `pilot/phase-1`)*: triage and GPUI removed from the bridge (schema v10). New `crates/whatsrust-pilot` with `pilot.toml` loading and validation, a std-only HTTP/SSE client for the daemon, live ingest with reconnect and backoff, history backfill that also fills gaps after reconnects, group/DM names, and `pilot.db` (`messages`, `chats`, `meta`). Commands: `run`, `backfill`, `chats`, `check-config`. Hot reload of `pilot.toml` moves to phase 2, when there is something to reload.
-2. **Triage:** project classification, incremental summaries with open items, intent detection, Unassigned inbox, cost cap.
+2. **Triage** *(done on `pilot/phase-2`)*: schema v2 (`summaries` with history, `llm_usage`, `jid_aliases`, triage columns on `chats`). OpenAI-compatible client (ureq, JSON mode, one retry on 429/5xx). A background worker with per-chat debounce (capped at 5× for busy groups), catch-up at start, and retry with backoff. Project order: manual → config `chats` → WhatsApp labels → LLM, with the confidence threshold and a stored suggestion below it. Incremental or full summaries with open items and intent in one JSON call; transcript delimited as untrusted data; the self-chat is treated as notes to self. Daily token cap (and USD cap when prices are set). `pilot.toml` hot reload; LLM key from the environment or `.env`. CLI: `inbox`, `summary`, `triage`, `tag`, `usage`. Live-tested against Gemini: about 1–3k tokens and 10–40 s per chat.
 3. **Web UI:** inbox, chat view, summaries, manual tagging, settings.
 4. **Drafts and commands:** automation level 2, `/resume`, `/digest`, `/draft`, `/tag`, the senders allowlist, Approve & Send.
 5. **Ask jobs:** CLI adapters (Claude Code first, then Codex and Antigravity), MCP read tools, session resume, automation level 3.
