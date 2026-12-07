@@ -27,6 +27,7 @@ COMMANDS:
     run            Backfill history, then follow the daemon's event stream (default)
     backfill       Backfill history once and exit
     chats [N]      List the N most recently active chats (default 20)
+    messages <jid> [N]  Show the last N messages of a chat (default 20)
     check-config   Validate the config file and exit
 
 OPTIONS:
@@ -86,8 +87,8 @@ fn real_main() -> Result<()> {
             let mut ingest = Ingest::new(cfg, db)?;
             let stored = ingest.backfill()?;
             let named = ingest.refresh_group_names()?;
-            let (messages, chats) = ingest.db().counts()?;
-            println!("stored {stored} new message(s); named {named} group(s); now {messages} messages in {chats} chats");
+            let (messages, chats, from_me) = ingest.db().counts()?;
+            println!("stored {stored} new message(s); named {named} group(s); now {messages} messages ({from_me} from you) in {chats} chats");
             Ok(())
         }
         "chats" => {
@@ -101,6 +102,34 @@ fn real_main() -> Result<()> {
                     c.last_message_at,
                     c.name.as_deref().unwrap_or("-"),
                     c.project_id.map(|p| format!("  [{p}]")).unwrap_or_default()
+                );
+            }
+            Ok(())
+        }
+        "messages" => {
+            let Some(chat) = rest.get(1) else { bail!("usage: messages <chat_jid> [N]") };
+            let chat = config::normalize_jid(chat);
+            let limit = rest.get(2).and_then(|n| n.parse().ok()).unwrap_or(20);
+            let db = Db::open(&cfg.pilot.db)?;
+            for (m, edited, revoked) in db.recent_messages(&chat, limit)? {
+                let who = if m.from_me {
+                    "me".to_string()
+                } else {
+                    m.sender_name.clone().unwrap_or_else(|| m.sender_jid.clone())
+                };
+                let flags = match (edited, revoked) {
+                    (_, true) => " [deleted]",
+                    (true, false) => " [edited]",
+                    _ => "",
+                };
+                println!(
+                    "{} {:<24} {:<8} {}{}  ({})",
+                    m.timestamp,
+                    who,
+                    m.kind,
+                    m.text.as_deref().unwrap_or(""),
+                    flags,
+                    m.message_id
                 );
             }
             Ok(())

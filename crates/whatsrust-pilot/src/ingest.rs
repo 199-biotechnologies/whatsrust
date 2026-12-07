@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tracing::{debug, info, warn};
 
-use crate::config::Config;
+use crate::config::{normalize_jid, Config};
 use crate::db::{now_secs, Db, Message, Source};
 use crate::http::{DaemonClient, SseEvent};
 
@@ -124,9 +124,9 @@ pub fn action_for_event(data: &str, cfg: &Config) -> Result<Action> {
     let from_me = ev.is_from_me || cfg.is_owner(&ev.sender);
     Ok(Action::Store(Message {
         message_id: ev.id,
-        chat_jid: ev.jid,
+        chat_jid: normalize_jid(&ev.jid),
         sender_name: if from_me || ev.push_name.is_empty() { None } else { Some(ev.push_name) },
-        sender_jid: ev.sender,
+        sender_jid: normalize_jid(&ev.sender),
         from_me,
         kind: kind.to_string(),
         text: if text.is_empty() { None } else { Some(text) },
@@ -143,8 +143,8 @@ fn message_from_history(row: HistoryRow, cfg: &Config) -> Option<Message> {
         _ => Some(Message {
             from_me: cfg.is_owner(&row.sender_jid),
             message_id: row.message_id,
-            chat_jid: row.chat_jid,
-            sender_jid: row.sender_jid,
+            chat_jid: normalize_jid(&row.chat_jid),
+            sender_jid: normalize_jid(&row.sender_jid),
             sender_name: None,
             kind: row.content_kind,
             text: row.body_text.filter(|t| !t.is_empty()),

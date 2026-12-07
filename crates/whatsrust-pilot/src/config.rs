@@ -365,12 +365,24 @@ impl Config {
     }
 }
 
+/// Normalize a JID as the daemon reports it. Some history rows carry a bare phone number
+/// (`557100000000`); those become `557100000000@s.whatsapp.net`.
+pub fn normalize_jid(j: &str) -> String {
+    let j = j.trim();
+    if !j.contains('@') && !j.is_empty() && j.chars().all(|c| c.is_ascii_digit()) {
+        format!("{j}@s.whatsapp.net")
+    } else {
+        j.to_string()
+    }
+}
+
 /// Compare two JIDs by user part and server, ignoring a device suffix (`user:device@server`).
 pub fn same_user(a: &str, b: &str) -> bool {
-    fn split(j: &str) -> (&str, &str) {
-        let (user, server) = j.split_once('@').unwrap_or((j, ""));
+    fn split(j: &str) -> (String, String) {
+        let j = normalize_jid(j);
+        let (user, server) = j.split_once('@').unwrap_or((&j, ""));
         let user = user.split(':').next().unwrap_or(user);
-        (user, server)
+        (user.to_string(), server.to_string())
     }
     split(a) == split(b)
 }
@@ -428,6 +440,7 @@ allow = [\"launch\"]
     fn owner_match_ignores_device_suffix() {
         let cfg = Config::parse(MINIMAL).unwrap();
         assert!(cfg.is_owner("5577991229001:12@s.whatsapp.net"));
+        assert!(cfg.is_owner("5577991229001"), "bare digits from history rows");
         assert!(!cfg.is_owner("5577991229001@lid"));
         assert!(!cfg.is_owner("5511000000000@s.whatsapp.net"));
     }

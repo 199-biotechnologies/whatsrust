@@ -222,6 +222,36 @@ impl Db {
             .optional()?)
     }
 
+    /// The newest `limit` messages of a chat, oldest first, with `edited` and `revoked` flags.
+    pub fn recent_messages(&self, chat_jid: &str, limit: usize) -> Result<Vec<(Message, bool, bool)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM (
+                 SELECT message_id, chat_jid, sender_jid, sender_name, from_me, kind, text, media_path,
+                        timestamp, edited, revoked, rowid
+                 FROM messages WHERE chat_jid = ?1
+                 ORDER BY timestamp DESC, rowid DESC LIMIT ?2
+             ) ORDER BY timestamp ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![chat_jid, limit as i64], |r| {
+            Ok((
+                Message {
+                    message_id: r.get(0)?,
+                    chat_jid: r.get(1)?,
+                    sender_jid: r.get(2)?,
+                    sender_name: r.get(3)?,
+                    from_me: r.get(4)?,
+                    kind: r.get(5)?,
+                    text: r.get(6)?,
+                    media_path: r.get(7)?,
+                    timestamp: r.get(8)?,
+                },
+                r.get(9)?,
+                r.get(10)?,
+            ))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     /// Chats ordered by latest activity, with message counts.
     pub fn list_chats(&self, limit: usize) -> Result<Vec<ChatSummaryRow>> {
         let mut stmt = self.conn.prepare(
@@ -245,12 +275,17 @@ impl Db {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    pub fn counts(&self) -> Result<(i64, i64)> {
-        let messages = self.conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+    /// (messages, chats with messages, messages from the owner)
+    pub fn counts(&self) -> Result<(i64, i64, i64)> {
+        let (messages, from_me) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(from_me), 0) FROM messages",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         let chats = self
             .conn
             .query_row("SELECT COUNT(*) FROM chats WHERE last_message_at > 0", [], |r| r.get(0))?;
-        Ok((messages, chats))
+        Ok((messages, chats, from_me))
     }
 }
 
@@ -317,7 +352,7 @@ mod tests {
         assert_eq!(chats[1].last_message_at, 100, "older backfill must not move last_message_at back");
         assert_eq!(chats[1].message_count, 2);
         assert_eq!(db.newest_timestamp().unwrap(), Some(200));
-        assert_eq!(db.counts().unwrap(), (3, 2));
+        assert_eq!(db.counts().unwrap(), (3, 2, 0));
     }
 
     #[test]
