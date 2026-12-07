@@ -2934,12 +2934,17 @@ async fn handle_event(
                 }
                 if !should_ignore_jid(&conv.id) {
                     let st = store.clone();
-                    let et = event_tx.clone();
                     let lazy_clone = lazy.clone();
+                    // Our own phone number (bare user part, the same form `resolve_sender` gives
+                    // live messages). Falls back to our LID when the PN is not known yet.
+                    let own_sender = match client.get_pn().await {
+                        Some(pn) => Some(pn.user.clone()),
+                        None => client.get_lid().await.map(|lid| lid.user.clone()),
+                    };
                     tokio::spawn(async move {
                         if let Some(full_conv) = lazy_clone.get_with_messages() {
                             let chat_jid = resolve_chat_jid(&full_conv.id, None, &st).await;
-                            let mut last_inbound: Option<WhatsAppInbound> = None;
+                            let is_group_chat = chat_jid.ends_with("@g.us");
                             for hs_msg in full_conv.messages.iter().take(25) {
                                 let Some(ref web_msg) = hs_msg.message else { continue };
                                 let Some(ref raw_msg) = web_msg.message else { continue };
@@ -2956,44 +2961,40 @@ async fn handle_event(
                                 }
                                 let is_from_me = web_msg.key.from_me.unwrap_or(false);
                                 let sender = if is_from_me {
-                                    "557185045827".to_string()
+                                    match &own_sender {
+                                        Some(own) => own.clone(),
+                                        None => {
+                                            debug!(msg_id = %msg_id, "skipping own history message: own JID unknown");
+                                            continue;
+                                        }
+                                    }
                                 } else {
-                                    web_msg
+                                    // History sync puts a group sender in WebMessageInfo.participant;
+                                    // key.participant is usually empty there.
+                                    let participant = web_msg
                                         .key
                                         .participant
                                         .clone()
-                                        .unwrap_or_else(|| chat_jid.clone())
+                                        .or_else(|| web_msg.participant.clone())
+                                        .filter(|p| !p.is_empty());
+                                    match participant {
+                                        Some(p) => resolve_sender(&p, None, &st).await,
+                                        None if !is_group_chat => resolve_sender(&chat_jid, None, &st).await,
+                                        None => {
+                                            debug!(msg_id = %msg_id, chat = %chat_jid, "skipping group history message without sender");
+                                            continue;
+                                        }
+                                    }
                                 };
                                 let ts = web_msg.message_timestamp.unwrap_or(0) as i64;
-                                if st
+                                // History goes to the history table only. It is not re-announced as a
+                                // live `Inbound` event; consumers pick it up through /api/history.
+                                if let Err(e) = st
                                     .insert_inbound(&chat_jid, &sender, &msg_id, "text", Some(&body), ts, None)
                                     .await
-                                    .is_ok()
                                 {
-                                    last_inbound = Some(WhatsAppInbound {
-                                        sequence: ts as u64,
-                                        bridge_id: "default".into(),
-                                        jid: chat_jid.clone(),
-                                        id: msg_id,
-                                        content: InboundContent::Text {
-                                            body,
-                                            link_preview: None,
-                                        },
-                                        sender: sender.clone(),
-                                        sender_raw: sender,
-                                        push_name: web_msg.push_name.clone().unwrap_or_default(),
-                                        timestamp: ts,
-                                        reply_to: None,
-                                        is_from_me,
-                                        is_group: chat_jid.ends_with("@g.us"),
-                                        mentions: Vec::new(),
-                                        ephemeral_expiration: None,
-                                        flags: MessageFlags::default(),
-                                    });
+                                    debug!(error = %e, msg_id = %msg_id, "history message not stored (may be duplicate)");
                                 }
-                            }
-                            if let Some(inb) = last_inbound {
-                                let _ = et.send(Arc::new(crate::bridge_events::BridgeEvent::Inbound(Arc::new(inb))));
                             }
                         }
                     });
@@ -3263,6 +3264,31 @@ async fn extract_content(
 }
 
 /// Inner recursive extractor with depth limit.
+/// `ProtocolMessage.Type.REVOKE`
+const PROTOCOL_REVOKE: i32 = 0;
+/// `ProtocolMessage.Type.MESSAGE_EDIT`
+const PROTOCOL_MESSAGE_EDIT: i32 = 14;
+
+/// Build an `Edit` from a protocol message carrying `key` (the edited message) and
+/// `edited_message` (its new content). Used for both the legacy wrapper and MESSAGE_EDIT.
+fn edit_from_protocol(proto: &wa::message::ProtocolMessage) -> InboundContent {
+    let target_id = proto.key.as_ref().and_then(|k| k.id.clone()).unwrap_or_default();
+    let edited = proto.edited_message.as_deref();
+    let new_text = edited
+        .and_then(|m| {
+            m.conversation.clone().or_else(|| {
+                m.extended_text_message.as_ref().and_then(|e| e.text.clone())
+            })
+        })
+        .unwrap_or_default();
+    let mentions = edited
+        .and_then(|m| m.extended_text_message.as_ref())
+        .and_then(|e| e.context_info.as_ref())
+        .map(|ci| ci.mentioned_jid.clone())
+        .unwrap_or_default();
+    InboundContent::Edit { target_id, new_text, mentions }
+}
+
 async fn extract_content_inner(
     msg: &wa::Message,
     client: &Arc<Client>,
@@ -3505,45 +3531,28 @@ async fn extract_content_inner(
         return ExtractResult::Unhandled;
     }
 
-    // --- Edit (incoming edit from others) ---
+    // --- Edit, legacy form: edited_message { protocol_message { edited_message } } ---
     if let Some(ref edited) = msg.edited_message {
         if let Some(ref inner) = edited.message {
             if let Some(ref proto) = inner.protocol_message {
-                let target_id = proto
-                    .key
-                    .as_ref()
-                    .and_then(|k| k.id.clone())
-                    .unwrap_or_default();
-                let new_text = proto
-                    .edited_message
-                    .as_ref()
-                    .and_then(|m| {
-                        m.conversation.clone().or_else(|| {
-                            m.extended_text_message
-                                .as_ref()
-                                .and_then(|e| e.text.clone())
-                        })
-                    })
-                    .unwrap_or_default();
-                let mentions = proto.edited_message.as_ref()
-                    .and_then(|m| m.extended_text_message.as_ref())
-                    .and_then(|e| e.context_info.as_ref())
-                    .map(|ci| ci.mentioned_jid.clone())
-                    .unwrap_or_default();
-                return ExtractResult::Content(InboundContent::Edit { target_id, new_text, mentions });
+                return ExtractResult::Content(edit_from_protocol(proto));
             }
         }
     }
 
-    // --- Protocol message (revokes / deletes) ---
+    // --- Protocol message (revokes / deletes, edits) ---
     if let Some(ref proto) = msg.protocol_message {
         // Revoke = type 0 (REVOKE) with a key
-        if proto.r#type == Some(0) {
+        if proto.r#type == Some(PROTOCOL_REVOKE) {
             if let Some(ref key) = proto.key {
                 return ExtractResult::Content(InboundContent::Revoke {
                     target_id: key.id.clone().unwrap_or_default(),
                 });
             }
+        }
+        // Edit, current form: protocol_message { type: MESSAGE_EDIT, key, edited_message }
+        if proto.r#type == Some(PROTOCOL_MESSAGE_EDIT) && proto.edited_message.is_some() {
+            return ExtractResult::Content(edit_from_protocol(proto));
         }
     }
 
@@ -4182,6 +4191,55 @@ fn rand_jitter_ms(base_ms: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn edit_proto(r#type: i32, target: &str, new_text: &str) -> wa::message::ProtocolMessage {
+        wa::message::ProtocolMessage {
+            r#type: Some(r#type),
+            key: Some(wa::MessageKey { id: Some(target.into()), ..Default::default() }),
+            edited_message: Some(Box::new(wa::Message {
+                conversation: Some(new_text.into()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_edit_from_protocol_message_edit() {
+        // Current WhatsApp edit form: protocol_message type MESSAGE_EDIT (14).
+        let proto = edit_proto(PROTOCOL_MESSAGE_EDIT, "AC1A9E569A93D6F2", "Olha editei");
+        match edit_from_protocol(&proto) {
+            InboundContent::Edit { target_id, new_text, mentions } => {
+                assert_eq!(target_id, "AC1A9E569A93D6F2");
+                assert_eq!(new_text, "Olha editei");
+                assert!(mentions.is_empty());
+            }
+            other => panic!("expected Edit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_edit_from_protocol_extended_text_and_mentions() {
+        let mut proto = edit_proto(PROTOCOL_MESSAGE_EDIT, "X", "");
+        proto.edited_message = Some(Box::new(wa::Message {
+            extended_text_message: Some(Box::new(wa::message::ExtendedTextMessage {
+                text: Some("hi @alice".into()),
+                context_info: Some(Box::new(wa::ContextInfo {
+                    mentioned_jid: vec!["1@s.whatsapp.net".into()],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }));
+        match edit_from_protocol(&proto) {
+            InboundContent::Edit { new_text, mentions, .. } => {
+                assert_eq!(new_text, "hi @alice");
+                assert_eq!(mentions, vec!["1@s.whatsapp.net".to_string()]);
+            }
+            other => panic!("expected Edit, got {other:?}"),
+        }
+    }
 
     #[test]
     fn test_normalize_phone() {
