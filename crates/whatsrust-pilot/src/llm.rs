@@ -58,11 +58,8 @@ impl OpenAiCompat {
             .send(body)
             .with_context(|| format!("POST {}", self.url))?;
         let status = resp.status().as_u16();
-        let retry_after = resp
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse().ok());
+        let retry_after =
+            resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse().ok());
         let text = resp.body_mut().read_to_string().context("reading LLM response")?;
         Ok((status, text, retry_after))
     }
@@ -100,9 +97,9 @@ impl Llm for OpenAiCompat {
 
 /// A client for the configured endpoint, or an error naming the missing key.
 pub fn from_config(cfg: &Config) -> Result<OpenAiCompat> {
-    let key = cfg.llm_api_key().with_context(|| {
-        format!("no LLM API key: set {} in the environment or in a .env file", cfg.llm.api_key_env)
-    })?;
+    let key = cfg
+        .llm_api_key()
+        .with_context(|| format!("no LLM API key: set {} in the environment or in a .env file", cfg.llm.api_key_env))?;
     Ok(OpenAiCompat::new(&cfg.llm, key))
 }
 

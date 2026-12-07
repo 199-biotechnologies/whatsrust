@@ -74,7 +74,12 @@ pub struct Response {
 
 impl Response {
     fn json(status: u16, v: &Value) -> Self {
-        Self { status, content_type: "application/json", body: v.to_string().into_bytes(), extra_headers: String::new() }
+        Self {
+            status,
+            content_type: "application/json",
+            body: v.to_string().into_bytes(),
+            extra_headers: String::new(),
+        }
     }
 
     fn ok(v: Value) -> Self {
@@ -111,12 +116,8 @@ impl Web {
             );
         }
         let port = bind.port();
-        let allowed_hosts = vec![
-            bind.to_string(),
-            format!("localhost:{port}"),
-            format!("127.0.0.1:{port}"),
-            format!("[::1]:{port}"),
-        ];
+        let allowed_hosts =
+            vec![bind.to_string(), format!("localhost:{port}"), format!("127.0.0.1:{port}"), format!("[::1]:{port}")];
         Ok(Self { cfg, bind, token, allowed_hosts })
     }
 
@@ -546,7 +547,11 @@ pub fn send_draft(db: &mut Db, cfg: &Config, body: &Value) -> Result<Response> {
         db.mark_draft_sent(id, text, &message_id)?;
     }
     db.mark_seen(&jid, now_secs())?;
-    db.audit("send", Some(&jid), &json!({ "draft_id": draft_id, "message_id": message_id, "chars": text.chars().count() }))?;
+    db.audit(
+        "send",
+        Some(&jid),
+        &json!({ "draft_id": draft_id, "message_id": message_id, "chars": text.chars().count() }),
+    )?;
     info!(chat = %jid, draft = ?draft_id, "message sent from the UI");
     Ok(Response::ok(json!({ "ok": true, "message_id": message_id })))
 }
@@ -764,7 +769,8 @@ workdir = "."
 
     #[test]
     fn parses_request_heads() {
-        let r = req("GET", "/api/chat?jid=5511%40s.whatsapp.net&q=a+b", &[("Host", "127.0.0.1:7280"), ("X-Pilot", "1")]);
+        let r =
+            req("GET", "/api/chat?jid=5511%40s.whatsapp.net&q=a+b", &[("Host", "127.0.0.1:7280"), ("X-Pilot", "1")]);
         assert_eq!(r.path, "/api/chat");
         assert_eq!(r.query["jid"], "5511@s.whatsapp.net");
         assert_eq!(r.query["q"], "a b");

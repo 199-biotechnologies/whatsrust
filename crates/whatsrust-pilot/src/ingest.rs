@@ -27,8 +27,13 @@ const MAX_BACKFILL_PAGES: usize = 1000;
 pub enum Action {
     /// A message, plus an `@lid` → phone alias learned from it, if any.
     Store(Message, Option<(String, String)>),
-    Edit { target_id: String, new_text: String },
-    Revoke { target_id: String },
+    Edit {
+        target_id: String,
+        new_text: String,
+    },
+    Revoke {
+        target_id: String,
+    },
     Ignore,
 }
 
@@ -395,7 +400,11 @@ mod tests {
 
     #[test]
     fn text_event_becomes_message() {
-        let a = action_for_event(&event(r#"{"type":"text","body":"hi","link_preview":null}"#, "5511@s.whatsapp.net", false), &cfg()).unwrap();
+        let a = action_for_event(
+            &event(r#"{"type":"text","body":"hi","link_preview":null}"#, "5511@s.whatsapp.net", false),
+            &cfg(),
+        )
+        .unwrap();
         let Action::Store(m, _) = a else { panic!("{a:?}") };
         assert_eq!(m.text.as_deref(), Some("hi"));
         assert_eq!(m.sender_name.as_deref(), Some("Alice"));
@@ -404,7 +413,9 @@ mod tests {
 
     #[test]
     fn own_messages_are_from_me_without_push_name() {
-        let a = action_for_event(&event(r#"{"type":"text","body":"yo"}"#, "5577991229001@s.whatsapp.net", false), &cfg()).unwrap();
+        let a =
+            action_for_event(&event(r#"{"type":"text","body":"yo"}"#, "5577991229001@s.whatsapp.net", false), &cfg())
+                .unwrap();
         let Action::Store(m, _) = a else { panic!() };
         assert!(m.from_me, "owner JID marks from_me even if the flag is false");
         assert_eq!(m.sender_name, None);
@@ -413,12 +424,32 @@ mod tests {
     #[test]
     fn media_edit_revoke_and_ignored_kinds() {
         let c = cfg();
-        let Action::Store(m, _) = action_for_event(&event(r#"{"type":"audio","mime":"audio/ogg","seconds":12,"is_voice":true}"#, "1@s.whatsapp.net", false), &c).unwrap() else { panic!() };
+        let Action::Store(m, _) = action_for_event(
+            &event(r#"{"type":"audio","mime":"audio/ogg","seconds":12,"is_voice":true}"#, "1@s.whatsapp.net", false),
+            &c,
+        )
+        .unwrap() else {
+            panic!()
+        };
         assert_eq!((m.kind.as_str(), m.text.as_deref()), ("audio", Some("[voice 12s]")));
-        let Action::Store(m, _) = action_for_event(&event(r#"{"type":"image","mime":"image/jpeg","caption":"look"}"#, "1@s.whatsapp.net", false), &c).unwrap() else { panic!() };
+        let Action::Store(m, _) = action_for_event(
+            &event(r#"{"type":"image","mime":"image/jpeg","caption":"look"}"#, "1@s.whatsapp.net", false),
+            &c,
+        )
+        .unwrap() else {
+            panic!()
+        };
         assert_eq!(m.text.as_deref(), Some("[image] look"));
         assert_eq!(
-            action_for_event(&event(r#"{"type":"edit","target_id":"M0","new_text":"fixed","mentions":[]}"#, "1@s.whatsapp.net", false), &c).unwrap(),
+            action_for_event(
+                &event(
+                    r#"{"type":"edit","target_id":"M0","new_text":"fixed","mentions":[]}"#,
+                    "1@s.whatsapp.net",
+                    false
+                ),
+                &c
+            )
+            .unwrap(),
             Action::Edit { target_id: "M0".into(), new_text: "fixed".into() }
         );
         assert_eq!(
@@ -426,7 +457,11 @@ mod tests {
             Action::Revoke { target_id: "M0".into() }
         );
         assert_eq!(
-            action_for_event(&event(r#"{"type":"reaction_added","target_id":"M0","emoji":"👍"}"#, "1@s.whatsapp.net", false), &c).unwrap(),
+            action_for_event(
+                &event(r#"{"type":"reaction_added","target_id":"M0","emoji":"👍"}"#, "1@s.whatsapp.net", false),
+                &c
+            )
+            .unwrap(),
             Action::Ignore
         );
     }
@@ -453,8 +488,11 @@ mod tests {
     fn handle_event_applies_edits() {
         let mut ingest = Ingest::new(ConfigHandle::fixed(cfg()), Db::open_in_memory().unwrap()).unwrap();
         let ev = |data: String| SseEvent { event: "inbound".into(), id: None, data };
-        assert!(ingest.handle_event(&ev(event(r#"{"type":"text","body":"helo"}"#, "1@s.whatsapp.net", false))).unwrap());
-        let mut edit = event(r#"{"type":"edit","target_id":"M1","new_text":"hello","mentions":[]}"#, "1@s.whatsapp.net", false);
+        assert!(ingest
+            .handle_event(&ev(event(r#"{"type":"text","body":"helo"}"#, "1@s.whatsapp.net", false)))
+            .unwrap());
+        let mut edit =
+            event(r#"{"type":"edit","target_id":"M1","new_text":"hello","mentions":[]}"#, "1@s.whatsapp.net", false);
         edit = edit.replace("\"id\":\"M1\"", "\"id\":\"M2\"");
         assert!(ingest.handle_event(&ev(edit)).unwrap());
         let (m, edited, _) = ingest.db().message("M1").unwrap().unwrap();
@@ -468,7 +506,8 @@ mod tests {
     #[test]
     fn lid_chats_merge_into_phone_chats_and_notify_triage() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut ingest = Ingest::new(ConfigHandle::fixed(cfg()), Db::open_in_memory().unwrap()).unwrap().with_notify(tx);
+        let mut ingest =
+            Ingest::new(ConfigHandle::fixed(cfg()), Db::open_in_memory().unwrap()).unwrap().with_notify(tx);
         let now = now_secs();
         let old = Message {
             message_id: "OLD".into(),

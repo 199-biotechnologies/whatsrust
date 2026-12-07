@@ -141,7 +141,11 @@ impl Commands {
             Err(e) => warn!(error = %format!("{e:#}"), "could not send the command reply"),
         }
         db.finish_command(&m.message_id, status, Some(&body))?;
-        db.audit("command", Some(&m.chat_jid), &json!({ "command": cmd, "args": args, "sender": sender, "status": status }))?;
+        db.audit(
+            "command",
+            Some(&m.chat_jid),
+            &json!({ "command": cmd, "args": args, "sender": sender, "status": status }),
+        )?;
         info!(command = %cmd, status, "command handled");
         Ok(Some(text))
     }
@@ -231,8 +235,13 @@ impl Commands {
                 ChatMatch::One(c) => Ok(*c),
                 ChatMatch::None => bail!("no chat matches {:?}", args.trim()),
                 ChatMatch::Many(v) => {
-                    let names: Vec<String> = v.iter().take(6).map(|c| format!("{} ({})", display_name(c), c.chat_jid)).collect();
-                    bail!("several chats match {:?}: {}. Be more specific or use the number.", args.trim(), names.join(", "))
+                    let names: Vec<String> =
+                        v.iter().take(6).map(|c| format!("{} ({})", display_name(c), c.chat_jid)).collect();
+                    bail!(
+                        "several chats match {:?}: {}. Be more specific or use the number.",
+                        args.trim(),
+                        names.join(", ")
+                    )
                 }
             };
         }
@@ -244,11 +253,8 @@ impl Commands {
 
     /// The chat's summary, refreshed first when messages arrived after it.
     fn resume(&mut self, chat: &ChatRow) -> Result<String> {
-        let stale = self
-            .triage
-            .db()
-            .latest_summary(&chat.chat_jid)?
-            .is_none_or(|s| s.last_message_ts < chat.last_message_at);
+        let stale =
+            self.triage.db().latest_summary(&chat.chat_jid)?.is_none_or(|s| s.last_message_ts < chat.last_message_at);
         if stale {
             self.triage.triage_chat(&chat.chat_jid, true)?;
         }
@@ -376,7 +382,9 @@ workdir = "."
     fn setup() -> (Commands, SentLog) {
         let cfg = ConfigHandle::fixed(Config::parse(CFG).unwrap());
         let mut db = Db::open_in_memory().unwrap();
-        for (id, chat, ts) in [("A", "5511@s.whatsapp.net", now_secs() - 30), ("B", "7@s.whatsapp.net", now_secs() - 20)] {
+        for (id, chat, ts) in
+            [("A", "5511@s.whatsapp.net", now_secs() - 30), ("B", "7@s.whatsapp.net", now_secs() - 20)]
+        {
             db.insert_message(
                 &Message {
                     message_id: id.into(),
@@ -447,7 +455,10 @@ workdir = "."
         assert!(r.starts_with("🤖 /resume (from Bia)"), "{r}");
         // ...but not /tag, and strangers get nothing at all.
         assert!(c.handle(&cmd("B2", "7@s.whatsapp.net", "7@s.whatsapp.net", false, "/tag shop")).unwrap().is_none());
-        assert!(c.handle(&cmd("S1", "5511@s.whatsapp.net", "5511@s.whatsapp.net", false, "/resume")).unwrap().is_none());
+        assert!(c
+            .handle(&cmd("S1", "5511@s.whatsapp.net", "5511@s.whatsapp.net", false, "/resume"))
+            .unwrap()
+            .is_none());
         assert_eq!(sent.lock().unwrap().len(), 1);
         // The owner gets told about unknown and later commands.
         let me = "9@s.whatsapp.net";

@@ -236,11 +236,10 @@ impl Db {
     /// Also creates or advances the chat row.
     pub fn insert_message(&mut self, m: &Message, source: Source) -> Result<bool> {
         let tx = self.conn.transaction()?;
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM messages WHERE message_id = ?1)",
-            params![m.message_id],
-            |r| r.get(0),
-        )?;
+        let exists: bool =
+            tx.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE message_id = ?1)", params![m.message_id], |r| {
+                r.get(0)
+            })?;
         if exists {
             // Keep the first copy; only fill fields the first source did not have.
             tx.execute(
@@ -277,18 +276,15 @@ impl Db {
 
     /// Apply an edit to a stored message. Returns `false` if the target is unknown.
     pub fn apply_edit(&mut self, target_id: &str, new_text: &str) -> Result<bool> {
-        Ok(self.conn.execute(
-            "UPDATE messages SET text = ?2, edited = 1 WHERE message_id = ?1",
-            params![target_id, new_text],
-        )? > 0)
+        Ok(self
+            .conn
+            .execute("UPDATE messages SET text = ?2, edited = 1 WHERE message_id = ?1", params![target_id, new_text])?
+            > 0)
     }
 
     /// Mark a stored message as deleted for everyone. Returns `false` if the target is unknown.
     pub fn apply_revoke(&mut self, target_id: &str) -> Result<bool> {
-        Ok(self
-            .conn
-            .execute("UPDATE messages SET revoked = 1 WHERE message_id = ?1", params![target_id])?
-            > 0)
+        Ok(self.conn.execute("UPDATE messages SET revoked = 1 WHERE message_id = ?1", params![target_id])? > 0)
     }
 
     /// Set a chat's display name (creating the chat row if needed).
@@ -388,14 +384,11 @@ impl Db {
 
     /// (messages, chats with messages, messages from the owner)
     pub fn counts(&self) -> Result<(i64, i64, i64)> {
-        let (messages, from_me) = self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(from_me), 0) FROM messages",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let chats = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM chats WHERE last_message_at > 0", [], |r| r.get(0))?;
+        let (messages, from_me) =
+            self.conn.query_row("SELECT COUNT(*), COALESCE(SUM(from_me), 0) FROM messages", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        let chats = self.conn.query_row("SELECT COUNT(*) FROM chats WHERE last_message_at > 0", [], |r| r.get(0))?;
         Ok((messages, chats, from_me))
     }
 
@@ -404,11 +397,7 @@ impl Db {
     pub fn chat(&self, chat_jid: &str) -> Result<Option<ChatRow>> {
         Ok(self
             .conn
-            .query_row(
-                &format!("SELECT {CHAT_COLUMNS} FROM chats WHERE chat_jid = ?1"),
-                params![chat_jid],
-                chat_row,
-            )
+            .query_row(&format!("SELECT {CHAT_COLUMNS} FROM chats WHERE chat_jid = ?1"), params![chat_jid], chat_row)
             .optional()?)
     }
 
@@ -418,9 +407,8 @@ impl Db {
             "SELECT {CHAT_COLUMNS} FROM chats
              WHERE last_message_at > ?1 ORDER BY last_message_at DESC LIMIT ?2"
         ))?;
-        let chats = stmt
-            .query_map(params![since_ts, limit as i64], chat_row)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let chats =
+            stmt.query_map(params![since_ts, limit as i64], chat_row)?.collect::<std::result::Result<Vec<_>, _>>()?;
         chats
             .into_iter()
             .map(|c| {
@@ -515,7 +503,8 @@ impl Db {
                              (SELECT c.name FROM chats c WHERE c.chat_jid = s.sender_jid))
              FROM (SELECT DISTINCT sender_jid FROM messages WHERE chat_jid = ?1) s",
         )?;
-        let rows = stmt.query_map(params![chat_jid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
+        let rows =
+            stmt.query_map(params![chat_jid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
         let mut names = std::collections::HashMap::new();
         for row in rows {
             if let (jid, Some(name)) = row? {
@@ -618,7 +607,9 @@ impl Db {
     }
 
     pub fn summary_count(&self, chat_jid: &str) -> Result<i64> {
-        Ok(self.conn.query_row("SELECT COUNT(*) FROM summaries WHERE chat_jid = ?1", params![chat_jid], |r| r.get(0))?)
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM summaries WHERE chat_jid = ?1", params![chat_jid], |r| r.get(0))?)
     }
 
     /// Changes whenever another connection commits (SQLite `PRAGMA data_version`).
@@ -704,7 +695,14 @@ impl Db {
     // ---- commands, bot messages, audit --------------------------------------------------
 
     /// Record a command message. Returns `false` if it was seen before (never run twice).
-    pub fn claim_command(&mut self, message_id: &str, chat_jid: &str, sender_jid: &str, command: &str, args: &str) -> Result<bool> {
+    pub fn claim_command(
+        &mut self,
+        message_id: &str,
+        chat_jid: &str,
+        sender_jid: &str,
+        command: &str,
+        args: &str,
+    ) -> Result<bool> {
         Ok(self.conn.execute(
             "INSERT OR IGNORE INTO commands (message_id, chat_jid, sender_jid, command, args, status, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6)",
@@ -1004,13 +1002,7 @@ pub struct UsageRow {
 
 /// Create the chat row if missing; advance `last_message_*` only when `ts` is newer;
 /// set `name` when given.
-fn touch_chat(
-    conn: &Connection,
-    chat_jid: &str,
-    name: Option<&str>,
-    ts: i64,
-    message_id: Option<&str>,
-) -> Result<()> {
+fn touch_chat(conn: &Connection, chat_jid: &str, name: Option<&str>, ts: i64, message_id: Option<&str>) -> Result<()> {
     conn.execute(
         "INSERT INTO chats (chat_jid, name, is_group, last_message_at, last_message_id, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -1026,10 +1018,7 @@ fn touch_chat(
 }
 
 pub fn now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -1180,11 +1169,8 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA_V1).unwrap();
         conn.pragma_update(None, "user_version", 1).unwrap();
-        conn.execute(
-            "INSERT INTO chats (chat_jid, last_message_at, updated_at) VALUES ('c@s.whatsapp.net', 5, 0)",
-            [],
-        )
-        .unwrap();
+        conn.execute("INSERT INTO chats (chat_jid, last_message_at, updated_at) VALUES ('c@s.whatsapp.net', 5, 0)", [])
+            .unwrap();
         let db = Db::init(conn).unwrap();
         assert_eq!(db.chat("c@s.whatsapp.net").unwrap().unwrap().intent, None);
         assert_eq!(db.chats_to_triage(0).unwrap().len(), 1);

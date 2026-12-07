@@ -67,9 +67,8 @@ fn real_main() -> Result<()> {
         .init();
 
     let mut args = std::env::args().skip(1);
-    let mut config_path = std::env::var_os("PILOT_CONFIG")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("pilot.toml"));
+    let mut config_path =
+        std::env::var_os("PILOT_CONFIG").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("pilot.toml"));
     let mut rest = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -108,7 +107,9 @@ fn real_main() -> Result<()> {
                 cfg.pilot.db.display()
             );
             match cfg.llm_api_key() {
-                Some(_) => println!("LLM: {} at {} (key from {})", cfg.llm.model, cfg.llm.base_url, cfg.llm.api_key_env),
+                Some(_) => {
+                    println!("LLM: {} at {} (key from {})", cfg.llm.model, cfg.llm.base_url, cfg.llm.api_key_env)
+                }
                 None => println!(
                     "LLM: no key found in {} (environment or .env); triage will only apply project rules",
                     cfg.llm.api_key_env

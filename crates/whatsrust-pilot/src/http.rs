@@ -27,9 +27,7 @@ pub struct SseEvent {
 
 impl DaemonClient {
     pub fn new(base_url: &str, token: Option<String>) -> Result<Self> {
-        let rest = base_url
-            .strip_prefix("http://")
-            .ok_or_else(|| anyhow!("whatsrust_url must start with http://"))?;
+        let rest = base_url.strip_prefix("http://").ok_or_else(|| anyhow!("whatsrust_url must start with http://"))?;
         let authority = rest.split('/').next().unwrap_or(rest);
         let (host, port) = match authority.rsplit_once(':') {
             Some((h, p)) => (h.to_string(), p.parse().context("invalid port in whatsrust_url")?),
@@ -43,19 +41,16 @@ impl DaemonClient {
             .to_socket_addrs()?
             .next()
             .ok_or_else(|| anyhow!("cannot resolve {}", self.host))?;
-        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
-            .with_context(|| format!("cannot connect to whatsrust daemon at {}:{} (is it running?)", self.host, self.port))?;
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).with_context(|| {
+            format!("cannot connect to whatsrust daemon at {}:{} (is it running?)", self.host, self.port)
+        })?;
         stream.set_read_timeout(Some(read_timeout))?;
         stream.set_write_timeout(Some(Duration::from_secs(10)))?;
         Ok(stream)
     }
 
     fn request_head(&self, method: &str, path: &str, accept: &str) -> String {
-        let auth = self
-            .token
-            .as_ref()
-            .map(|t| format!("Authorization: Bearer {t}\r\n"))
-            .unwrap_or_default();
+        let auth = self.token.as_ref().map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
         format!(
             "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nAccept: {accept}\r\n{auth}Connection: close\r\n\r\n",
             self.host, self.port
@@ -150,18 +145,12 @@ fn parse_status_line(line: &str) -> Result<u16> {
     if !proto.starts_with("HTTP/") {
         bail!("not an HTTP response: {:?}", line.trim());
     }
-    parts
-        .next()
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| anyhow!("bad status line: {:?}", line.trim()))
+    parts.next().and_then(|s| s.parse().ok()).ok_or_else(|| anyhow!("bad status line: {:?}", line.trim()))
 }
 
 /// Split a full `Connection: close` response into status and body.
 fn split_response(raw: &[u8]) -> Result<(u16, &[u8])> {
-    let end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| anyhow!("incomplete HTTP response"))?;
+    let end = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| anyhow!("incomplete HTTP response"))?;
     let head = std::str::from_utf8(&raw[..end]).context("non-UTF-8 response headers")?;
     let status = parse_status_line(head.lines().next().unwrap_or(""))?;
     Ok((status, &raw[end + 4..]))
