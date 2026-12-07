@@ -14,11 +14,26 @@ backfill_days = 7          # history window imported and kept in sync
 stream_idle_secs = 90      # reconnect if the event stream is silent this long
 resync_secs = 300          # re-read history this often while streaming (catches history sync)
 
-[llm]                      # used from phase 2
+[triage]                   # automatic project, summary and intent per chat
+enabled = true
+debounce_secs = 20         # wait for a chat to go quiet (capped at 5x for busy groups)
+confidence_threshold = 0.7 # below this the AI project guess is only a suggestion
+max_age_hours = 48         # older chats are triaged only on demand
+context_messages = 60      # messages sent for a full summary
+full_resummary_every = 50  # re-summarize from scratch after this many new messages
+include_groups = true
+classify_unassigned = true # triage chats with no project (needed to classify them)
+
+[llm]                      # any OpenAI-compatible endpoint; Gemini by default
 base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
-api_key_env = "GEMINI_API_KEY"
+api_key_env = "GEMINI_API_KEY" # read from the environment or a .env next to this file / in the cwd
 model = "gemini-3.5-flash"
-max_daily_usd = 2.0
+# reasoning_effort = "low"  # sent as-is when set
+max_daily_tokens = 2000000 # hard cap for automatic triage
+max_daily_usd = 2.0        # enforced only when both prices are set
+# price_in_per_mtok = 0.30  # USD per million prompt tokens (check your provider)
+# price_out_per_mtok = 2.50 # USD per million completion tokens
+timeout_secs = 120
 
 # Who may send commands (/resume, /ask, /fix, ...). Everyone else is context only.
 [[senders]]
@@ -29,6 +44,7 @@ allow = ["resume", "digest", "draft", "ask", "fix", "tag", "jobs", "cancel"]
 # [[projects]]
 # id = "whatsrust"
 # name = "WhatsRust"
+# description = "Rust WhatsApp bridge and its AI pilot"   # helps the classifier
 # workdir = "C:/path/to/whatsrust"
 # brief = "PROJECT.md"            # optional context file inside workdir
 # chats = ["5500000000000@s.whatsapp.net"]

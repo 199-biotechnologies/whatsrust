@@ -25,7 +25,7 @@ Pure Rust WhatsApp bridge. Single binary, no Node.js.
 - `src/instance_lock.rs` — single-instance file lock
 - `src/lib.rs` — library crate entry: all modules pub (consumed by habb)
 - `src/main.rs` — binary: daemon mode (REPL + API) + CLI client (57 commands) + MCP mode
-- `crates/whatsrust-pilot/` — companion service (separate binary, own `pilot.db`): history mirror via REST/SSE now; triage, web UI and agent jobs in later phases. Design: `docs/plans/2026-12-07-whatsrust-pilot-design.md`. Talks to the daemon only over HTTP, never links the bridge or wa-rs
+- `crates/whatsrust-pilot/` — companion service (separate binary, own `pilot.db`): history mirror via REST/SSE (`ingest.rs`), LLM triage worker (`triage.rs`, `llm.rs`): project, rolling summary, intent; web UI and agent jobs in later phases. Design: `docs/plans/2026-12-07-whatsrust-pilot-design.md`. Talks to the daemon only over HTTP, never links the bridge or wa-rs
 
 ## Patterns
 - SQLite-first sends: all 17 ops enqueue to SQLite via `enqueue_job()`, worker executes via `execute_job()`
@@ -42,6 +42,6 @@ Pure Rust WhatsApp bridge. Single binary, no Node.js.
 
 ## whatsrust-pilot
 - AI features (summaries, project tagging, drafts, coding-agent jobs) live in `crates/whatsrust-pilot`, NOT in the bridge. Keep the bridge a plain WhatsApp bridge so it stays easy to sync with upstream.
-- Config: `pilot.toml` (gitignored; template `crates/whatsrust-pilot/pilot.example.toml`). Data: `pilot.db` (gitignored).
+- Config: `pilot.toml` (gitignored; template `crates/whatsrust-pilot/pilot.example.toml`). Data: `pilot.db` (gitignored). Schema migrations in `db.rs` (`PRAGMA user_version`, currently v2). The LLM key is read from `llm.api_key_env` in the environment or a `.env`; `pilot.toml` hot-reloads.
 - Run: `cargo run -p whatsrust-pilot -- --config pilot.toml run` with the daemon running.
 - Agents are the vendors' own CLIs (claude, codex, agy) logged in by the owner; never reuse their OAuth tokens in other tools.

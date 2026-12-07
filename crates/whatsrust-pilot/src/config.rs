@@ -1,12 +1,14 @@
 //! `pilot.toml`: loading, defaults and validation.
 //!
-//! The whole file is parsed and validated from phase 1 on, but triage (LLM), projects,
-//! senders and agents are only acted on from phase 2, hence the dead-code allowance.
+//! The whole file is parsed and validated up front. Senders and agents are only acted on
+//! from phase 4, hence the dead-code allowance.
 #![allow(dead_code)]
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -24,6 +26,8 @@ pub struct Config {
     #[serde(default)]
     pub ingest: IngestSection,
     #[serde(default)]
+    pub triage: TriageSection,
+    #[serde(default)]
     pub llm: LlmSection,
     #[serde(default)]
     pub senders: Vec<Sender>,
@@ -31,6 +35,9 @@ pub struct Config {
     pub projects: Vec<Project>,
     #[serde(default)]
     pub agents: Vec<Agent>,
+    /// Folder of the config file; `.env` is looked up here (then in the working directory).
+    #[serde(skip)]
+    pub base_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -80,16 +87,77 @@ impl Default for IngestSection {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct TriageSection {
+    /// Run automatic triage (summary, project, intent) on new messages.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Wait this long after a chat's last message before triaging it (bursts become one call).
+    #[serde(default = "default_debounce_secs")]
+    pub debounce_secs: u64,
+    /// Below this confidence the AI's project guess is only a suggestion; the chat stays Unassigned.
+    #[serde(default = "default_confidence_threshold")]
+    pub confidence_threshold: f64,
+    /// Chats idle longer than this are not triaged automatically (only on demand).
+    #[serde(default = "default_max_age_hours")]
+    pub max_age_hours: u64,
+    /// Messages given to the model for a full summary.
+    #[serde(default = "default_context_messages")]
+    pub context_messages: usize,
+    /// Re-summarize from scratch after this many messages, to correct drift.
+    #[serde(default = "default_full_resummary_every")]
+    pub full_resummary_every: i64,
+    /// Triage group chats too.
+    #[serde(default = "default_true")]
+    pub include_groups: bool,
+    /// Triage chats that belong to no project (needed to classify them).
+    #[serde(default = "default_true")]
+    pub classify_unassigned: bool,
+}
+
+impl Default for TriageSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            debounce_secs: default_debounce_secs(),
+            confidence_threshold: default_confidence_threshold(),
+            max_age_hours: default_max_age_hours(),
+            context_messages: default_context_messages(),
+            full_resummary_every: default_full_resummary_every(),
+            include_groups: true,
+            classify_unassigned: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LlmSection {
+    /// OpenAI-compatible endpoint (`<base_url>/chat/completions`).
     #[serde(default = "default_llm_base_url")]
     pub base_url: String,
+    /// Environment variable (or `.env` entry) holding the API key.
     #[serde(default = "default_llm_api_key_env")]
     pub api_key_env: String,
     #[serde(default = "default_llm_model")]
     pub model: String,
-    /// Hard daily spending cap for automatic triage, in USD.
+    /// Hard daily cap on tokens (prompt + completion) for automatic triage. Always enforced.
+    #[serde(default = "default_max_daily_tokens")]
+    pub max_daily_tokens: u64,
+    /// Hard daily cap in USD. Enforced only when both prices below are set.
     #[serde(default = "default_max_daily_usd")]
     pub max_daily_usd: f64,
+    /// USD per million prompt tokens, from your provider's price list.
+    #[serde(default)]
+    pub price_in_per_mtok: Option<f64>,
+    /// USD per million completion tokens.
+    #[serde(default)]
+    pub price_out_per_mtok: Option<f64>,
+    #[serde(default = "default_llm_timeout")]
+    pub timeout_secs: u64,
+    /// Optional `reasoning_effort` sent to the endpoint (e.g. `"low"` for Gemini thinking
+    /// models, to keep triage cheap). Omitted when unset.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 impl Default for LlmSection {
@@ -98,8 +166,23 @@ impl Default for LlmSection {
             base_url: default_llm_base_url(),
             api_key_env: default_llm_api_key_env(),
             model: default_llm_model(),
+            max_daily_tokens: default_max_daily_tokens(),
             max_daily_usd: default_max_daily_usd(),
+            price_in_per_mtok: None,
+            price_out_per_mtok: None,
+            timeout_secs: default_llm_timeout(),
+            reasoning_effort: None,
         }
+    }
+}
+
+impl LlmSection {
+    /// Cost of a call in USD, when prices are configured.
+    pub fn cost_usd(&self, prompt_tokens: u64, completion_tokens: u64) -> Option<f64> {
+        Some(
+            prompt_tokens as f64 / 1e6 * self.price_in_per_mtok?
+                + completion_tokens as f64 / 1e6 * self.price_out_per_mtok?,
+        )
     }
 }
 
@@ -117,6 +200,9 @@ pub struct Sender {
 pub struct Project {
     pub id: String,
     pub name: String,
+    /// One or two sentences for the classifier: what the project is and who talks about it.
+    #[serde(default)]
+    pub description: Option<String>,
     pub workdir: PathBuf,
     /// Context file inside `workdir`, used for reply drafts.
     #[serde(default)]
@@ -185,6 +271,30 @@ fn default_bind() -> String {
 fn default_backfill_days() -> u32 {
     7
 }
+fn default_true() -> bool {
+    true
+}
+fn default_debounce_secs() -> u64 {
+    20
+}
+fn default_confidence_threshold() -> f64 {
+    0.7
+}
+fn default_max_age_hours() -> u64 {
+    48
+}
+fn default_context_messages() -> usize {
+    60
+}
+fn default_full_resummary_every() -> i64 {
+    50
+}
+fn default_max_daily_tokens() -> u64 {
+    2_000_000
+}
+fn default_llm_timeout() -> u64 {
+    120
+}
 fn default_resync_secs() -> u64 {
     300
 }
@@ -219,10 +329,11 @@ impl Config {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read config {}", path.display()))?;
         let mut cfg = Self::parse(&raw).with_context(|| format!("invalid config {}", path.display()))?;
-        let base = path.parent().unwrap_or_else(|| Path::new("."));
+        let base = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
         if cfg.pilot.db.is_relative() {
             cfg.pilot.db = base.join(&cfg.pilot.db);
         }
+        cfg.base_dir = base.to_path_buf();
         cfg.validate_paths()?;
         Ok(cfg)
     }
@@ -260,6 +371,36 @@ impl Config {
         }
         if !self.llm.max_daily_usd.is_finite() || self.llm.max_daily_usd < 0.0 {
             errors.push("llm.max_daily_usd must be zero or positive".into());
+        }
+        for (name, price) in [
+            ("llm.price_in_per_mtok", self.llm.price_in_per_mtok),
+            ("llm.price_out_per_mtok", self.llm.price_out_per_mtok),
+        ] {
+            if price.is_some_and(|p| !p.is_finite() || p < 0.0) {
+                errors.push(format!("{name} must be zero or positive"));
+            }
+        }
+        if self.llm.price_in_per_mtok.is_some() != self.llm.price_out_per_mtok.is_some() {
+            errors.push("llm.price_in_per_mtok and llm.price_out_per_mtok must be set together".into());
+        }
+        if !self.llm.base_url.starts_with("https://") && !self.llm.base_url.starts_with("http://") {
+            errors.push(format!("llm.base_url must be an http(s) URL (got {:?})", self.llm.base_url));
+        }
+        if self.llm.model.trim().is_empty() {
+            errors.push("llm.model must not be empty".into());
+        }
+        if self.llm.timeout_secs == 0 {
+            errors.push("llm.timeout_secs must be at least 1".into());
+        }
+        let t = &self.triage;
+        if !(0.0..=1.0).contains(&t.confidence_threshold) {
+            errors.push("triage.confidence_threshold must be between 0 and 1".into());
+        }
+        if !(5..=500).contains(&t.context_messages) {
+            errors.push("triage.context_messages must be between 5 and 500".into());
+        }
+        if t.full_resummary_every < 1 {
+            errors.push("triage.full_resummary_every must be at least 1".into());
         }
 
         for s in &self.senders {
@@ -370,6 +511,123 @@ impl Config {
     pub fn is_owner(&self, jid: &str) -> bool {
         self.pilot.owner_jids.iter().any(|o| same_user(o, jid))
     }
+
+    /// The LLM API key: the environment variable named by `llm.api_key_env`, else the same
+    /// key in a `.env` file next to the config, else in the working directory.
+    pub fn llm_api_key(&self) -> Option<String> {
+        let name = &self.llm.api_key_env;
+        if let Some(v) = std::env::var(name).ok().filter(|v| !v.is_empty()) {
+            return Some(v);
+        }
+        [self.base_dir.join(".env"), PathBuf::from(".env")]
+            .iter()
+            .filter_map(|p| std::fs::read_to_string(p).ok())
+            .find_map(|raw| dotenv_lookup(&raw, name))
+    }
+
+    pub fn project(&self, id: &str) -> Option<&Project> {
+        self.projects.iter().find(|p| p.id == id)
+    }
+
+    /// The project that lists this chat in `chats`, if any.
+    pub fn project_for_chat(&self, chat_jid: &str) -> Option<&Project> {
+        self.projects.iter().find(|p| p.chats.iter().any(|c| same_user(c, chat_jid)))
+    }
+
+    /// The first project mapped to one of these WhatsApp label names (case-insensitive).
+    pub fn project_for_labels<'a>(&self, labels: impl IntoIterator<Item = &'a str>) -> Option<&Project> {
+        let labels: Vec<String> = labels.into_iter().map(|l| l.trim().to_lowercase()).collect();
+        self.projects
+            .iter()
+            .find(|p| p.labels.iter().any(|l| labels.contains(&l.trim().to_lowercase())))
+    }
+}
+
+/// Find `KEY=value` in `.env` text. Supports `export KEY=...`, comments and quoted values.
+pub fn dotenv_lookup(raw: &str, key: &str) -> Option<String> {
+    raw.lines().find_map(|line| {
+        let line = line.trim();
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let (k, v) = line.split_once('=')?;
+        if k.trim() != key || line.starts_with('#') {
+            return None;
+        }
+        let v = v.trim();
+        let v = v
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(v);
+        Some(v.to_string()).filter(|v| !v.is_empty())
+    })
+}
+
+/// The current config, reloaded from disk when the file changes.
+///
+/// Checks the file's modification time at most every two seconds. An invalid edit is logged
+/// and ignored: the last good config stays in use.
+#[derive(Clone)]
+pub struct ConfigHandle {
+    inner: Arc<Mutex<HandleState>>,
+}
+
+struct HandleState {
+    path: Option<PathBuf>,
+    config: Arc<Config>,
+    mtime: Option<SystemTime>,
+    checked: Instant,
+}
+
+impl ConfigHandle {
+    pub fn load(path: &Path) -> Result<Self> {
+        let config = Config::load(path)?;
+        Ok(Self::with_state(Some(path.to_path_buf()), config))
+    }
+
+    /// A handle that never reloads (tests, one-shot commands).
+    pub fn fixed(config: Config) -> Self {
+        Self::with_state(None, config)
+    }
+
+    fn with_state(path: Option<PathBuf>, config: Config) -> Self {
+        let mtime = path.as_deref().and_then(mtime_of);
+        Self {
+            inner: Arc::new(Mutex::new(HandleState {
+                path,
+                config: Arc::new(config),
+                mtime,
+                checked: Instant::now(),
+            })),
+        }
+    }
+
+    pub fn current(&self) -> Arc<Config> {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.checked.elapsed() >= Duration::from_secs(2) {
+            st.checked = Instant::now();
+            if let Some(path) = st.path.clone() {
+                let mtime = mtime_of(&path);
+                if mtime.is_some() && mtime != st.mtime {
+                    st.mtime = mtime;
+                    match Config::load(&path) {
+                        Ok(cfg) => {
+                            tracing::info!(path = %path.display(), "config reloaded");
+                            st.config = Arc::new(cfg);
+                        }
+                        Err(e) => tracing::warn!(
+                            error = %format!("{e:#}"),
+                            "config change ignored: the file is invalid; keeping the previous config"
+                        ),
+                    }
+                }
+            }
+        }
+        st.config.clone()
+    }
+}
+
+fn mtime_of(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 /// Normalize a JID as the daemon reports it. Some history rows carry a bare phone number
@@ -380,6 +638,15 @@ pub fn normalize_jid(j: &str) -> String {
         format!("{j}@s.whatsapp.net")
     } else {
         j.to_string()
+    }
+}
+
+/// [`normalize_jid`] plus dropping a device suffix: `123:7@lid` becomes `123@lid`.
+pub fn bare_jid(j: &str) -> String {
+    let j = normalize_jid(j);
+    match j.split_once('@') {
+        Some((user, server)) => format!("{}@{server}", user.split(':').next().unwrap_or(user)),
+        None => j,
     }
 }
 
@@ -450,5 +717,56 @@ allow = [\"launch\"]
         assert!(cfg.is_owner("5577991229001"), "bare digits from history rows");
         assert!(!cfg.is_owner("5577991229001@lid"));
         assert!(!cfg.is_owner("5511000000000@s.whatsapp.net"));
+        assert_eq!(bare_jid("123:7@lid"), "123@lid");
+        assert_eq!(bare_jid("55119"), "55119@s.whatsapp.net");
+    }
+
+    #[test]
+    fn triage_and_llm_settings_are_checked() {
+        let cfg = Config::parse(MINIMAL).unwrap();
+        assert_eq!(cfg.triage.debounce_secs, 20);
+        assert_eq!(cfg.llm.cost_usd(1_000_000, 0), None, "no prices, no cost");
+
+        let raw = format!(
+            "{MINIMAL}\n[triage]\nconfidence_threshold = 1.5\ncontext_messages = 2\n\
+             [llm]\nbase_url = \"ftp://x\"\nprice_in_per_mtok = 0.3\n"
+        );
+        let err = Config::parse(&raw).unwrap_err().to_string();
+        assert!(err.contains("confidence_threshold"), "{err}");
+        assert!(err.contains("context_messages"), "{err}");
+        assert!(err.contains("base_url"), "{err}");
+        assert!(err.contains("must be set together"), "{err}");
+
+        let priced = format!("{MINIMAL}\n[llm]\nprice_in_per_mtok = 0.5\nprice_out_per_mtok = 2.0\n");
+        let cfg = Config::parse(&priced).unwrap();
+        assert_eq!(cfg.llm.cost_usd(2_000_000, 500_000), Some(2.0));
+    }
+
+    #[test]
+    fn dotenv_values() {
+        let raw = "# comment\nOTHER=1\nexport GEMINI_API_KEY=\"abc\"\nEMPTY=\n";
+        assert_eq!(dotenv_lookup(raw, "GEMINI_API_KEY").as_deref(), Some("abc"));
+        assert_eq!(dotenv_lookup(raw, "OTHER").as_deref(), Some("1"));
+        assert_eq!(dotenv_lookup(raw, "EMPTY"), None);
+        assert_eq!(dotenv_lookup("#KEY=x", "KEY"), None);
+    }
+
+    #[test]
+    fn project_lookup_by_chat_and_label() {
+        let raw = format!(
+            "{MINIMAL}
+[[projects]]
+id = \"shop\"
+name = \"Shop\"
+workdir = \".\"
+chats = [\"120363@g.us\"]
+labels = [\"Loja\"]
+"
+        );
+        let cfg = Config::parse(&raw).unwrap();
+        assert_eq!(cfg.project_for_chat("120363@g.us").map(|p| p.id.as_str()), Some("shop"));
+        assert!(cfg.project_for_chat("999@g.us").is_none());
+        assert_eq!(cfg.project_for_labels(["x", " loja "]).map(|p| p.id.as_str()), Some("shop"));
+        assert!(cfg.project_for_labels(["x"]).is_none());
     }
 }
