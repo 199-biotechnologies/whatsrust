@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use tracing::{debug, info, warn};
 
 use crate::config::{bare_jid, normalize_jid, Config, ConfigHandle};
-use crate::db::{now_secs, ChatRow, Db, ProjectSource, SummaryRow};
+use crate::db::{now_secs, ChatRow, Db, DraftRow, Message, ProjectSource, Source, SummaryRow};
 use crate::http::DaemonClient;
 use crate::triage::{utc_day, Outcome, Triage};
 
@@ -257,6 +257,28 @@ impl Web {
                     Err(e) => Response::error(502, format!("{e:#}")),
                 }
             }
+            ("POST", "/api/draft/generate") => {
+                let body = json_body(req)?;
+                let db = self.db(&cfg)?;
+                let jid = chat_param(&db, body.get("jid").and_then(Value::as_str))?;
+                let instruction = body.get("instruction").and_then(Value::as_str);
+                let mut triage = Triage::new(self.cfg.clone(), db, None);
+                match triage.draft(&jid, instruction, "llm:ui") {
+                    Ok(d) => Response::ok(draft_json(&d)),
+                    Err(e) => Response::error(502, format!("{e:#}")),
+                }
+            }
+            ("POST", "/api/draft/discard") => {
+                let body = json_body(req)?;
+                let id = body.get("id").and_then(Value::as_i64).context("missing draft id")?;
+                let ok = self.db(&cfg)?.discard_draft(id)?;
+                Response::ok(json!({ "ok": ok }))
+            }
+            ("POST", "/api/draft/send") => {
+                let body = json_body(req)?;
+                let mut db = self.db(&cfg)?;
+                send_draft(&mut db, &cfg, &body)?
+            }
             ("GET", "/api/settings") => Response::ok(settings_json(&cfg, &self.cfg)),
             ("GET", "/api/usage") => Response::ok(usage_json(&self.db(&cfg)?, &cfg)?),
             ("GET", _) if req.path.starts_with("/api/") => Response::error(404, "not found"),
@@ -411,8 +433,71 @@ pub fn chat_json(db: &mut Db, cfg: &Config, jid: &str, before: Option<i64>, limi
         "last_triaged_at": c.last_triaged_at,
         "summary": summary,
         "messages": messages,
+        "draft": db.pending_draft(jid)?.as_ref().map(draft_json),
         "projects": cfg.projects.iter().map(|p| json!({ "id": p.id, "name": p.name })).collect::<Vec<_>>(),
     })))
+}
+
+fn draft_json(d: &DraftRow) -> Value {
+    json!({
+        "id": d.id,
+        "text": d.text,
+        "source": d.source,
+        "instruction": d.instruction,
+        "reply_to": d.reply_to,
+        "created_at": d.created_at,
+    })
+}
+
+/// Approve & Send: send `text` to the chat through the daemon, store it as the owner's
+/// message and mark the draft sent. The only place the pilot sends to a contact, and only
+/// on the owner's explicit request from the UI.
+pub fn send_draft(db: &mut Db, cfg: &Config, body: &Value) -> Result<Response> {
+    let jid = chat_param(db, body.get("jid").and_then(Value::as_str))?;
+    let text = body.get("text").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    if text.is_empty() {
+        return Ok(Response::error(400, "nothing to send"));
+    }
+    if text.chars().count() > 4000 {
+        return Ok(Response::error(400, "message too long (max 4000 characters)"));
+    }
+    if db.chat(&jid)?.is_none() {
+        return Ok(Response::error(404, format!("unknown chat {jid}")));
+    }
+    let draft_id = body.get("draft_id").and_then(Value::as_i64);
+    if let Some(id) = draft_id {
+        match db.draft(id)? {
+            Some(d) if d.chat_jid == jid && d.status == "pending" => {}
+            Some(d) if d.status == "sent" => return Ok(Response::error(409, "this draft was already sent")),
+            _ => return Ok(Response::error(409, "the draft is no longer pending; reload the chat")),
+        }
+    }
+    let client = DaemonClient::new(&cfg.pilot.whatsrust_url, cfg.whatsrust_token())?;
+    let message_id = match client.send_text(&jid, text) {
+        Ok(id) => id,
+        Err(e) => return Ok(Response::error(502, format!("send failed: {e:#}"))),
+    };
+    db.insert_message(
+        &Message {
+            message_id: message_id.clone(),
+            chat_jid: jid.clone(),
+            sender_jid: cfg.self_chat(),
+            sender_name: None,
+            from_me: true,
+            kind: "text".into(),
+            text: Some(text.to_string()),
+            media_path: None,
+            timestamp: now_secs(),
+        },
+        Source::Pilot,
+    )?;
+    if let Some(id) = draft_id {
+        db.mark_draft_sent(id, text, &message_id)?;
+    }
+    db.mark_seen(&jid, now_secs())?;
+    db.audit("send", Some(&jid), &json!({ "draft_id": draft_id, "message_id": message_id, "chars": text.chars().count() }))?;
+    info!(chat = %jid, draft = ?draft_id, "message sent from the UI");
+    Ok(Response::ok(json!({ "ok": true, "message_id": message_id })))
 }
 
 /// The effective config, without secrets.
@@ -577,6 +662,7 @@ fn write_response(mut stream: TcpStream, resp: Response) -> Result<()> {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "Error",

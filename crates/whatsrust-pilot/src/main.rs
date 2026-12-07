@@ -4,6 +4,8 @@
 //! history into `pilot.db` and triages chats (project, summary, intent) with an
 //! OpenAI-compatible LLM. Serves the web UI on `pilot.bind`. Agent jobs come in later phases.
 
+mod assist;
+mod commands;
 mod config;
 mod db;
 mod http;
@@ -31,8 +33,8 @@ USAGE:
     whatsrust-pilot [--config <path>] <command>
 
 COMMANDS:
-    run                   Backfill, follow the daemon's event stream, triage chats and serve
-                          the web UI on pilot.bind (default)
+    run                   Backfill, follow the daemon's event stream, triage chats, run
+                          WhatsApp /commands and serve the web UI on pilot.bind (default)
     ui                    Serve only the web UI (no ingest or triage)
     backfill              Backfill history once and exit
     chats [N]             List the N most recently active chats (default 20)
@@ -266,7 +268,12 @@ fn real_main() -> Result<()> {
                 );
             }
             web::Web::new(handle.clone())?.spawn()?;
-            let mut ingest = Ingest::new(handle.clone(), open_db()?)?.with_notify(tx);
+            let commands = commands::spawn_worker(
+                handle.clone(),
+                open_db()?,
+                DaemonClient::new(&cfg.pilot.whatsrust_url, cfg.whatsrust_token())?,
+            );
+            let mut ingest = Ingest::new(handle.clone(), open_db()?)?.with_notify(tx).with_commands(commands);
             ingest.run()
         }
         "ui" => {

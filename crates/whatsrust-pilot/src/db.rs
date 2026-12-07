@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS messages (
@@ -47,6 +47,51 @@ CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+";
+
+const SCHEMA_V4: &str = "
+CREATE TABLE IF NOT EXISTS drafts (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_jid         TEXT NOT NULL,
+    reply_to         TEXT,                    -- message the draft answers, if any
+    text             TEXT NOT NULL,
+    source           TEXT NOT NULL,           -- llm (triage) | llm:ui | llm:command
+    instruction      TEXT,                    -- what the owner asked for, if anything
+    status           TEXT NOT NULL,           -- pending | sent | discarded | superseded
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL,
+    sent_message_id  TEXT,
+    sent_at          INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_drafts_chat ON drafts(chat_jid, id DESC);
+
+-- WhatsApp commands seen, so each runs once even when its message is replayed.
+CREATE TABLE IF NOT EXISTS commands (
+    message_id  TEXT PRIMARY KEY,
+    chat_jid    TEXT NOT NULL,
+    sender_jid  TEXT NOT NULL,
+    command     TEXT NOT NULL,
+    args        TEXT NOT NULL,
+    status      TEXT NOT NULL,                -- running | done | denied | error
+    reply       TEXT,
+    created_at  INTEGER NOT NULL
+);
+
+-- Messages the pilot itself sent as command replies: not conversation, never commands.
+CREATE TABLE IF NOT EXISTS bot_messages (
+    message_id  TEXT PRIMARY KEY,
+    chat_jid    TEXT NOT NULL,
+    created_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts        INTEGER NOT NULL,
+    kind      TEXT NOT NULL,                  -- send | command | draft
+    chat_jid  TEXT,
+    detail    TEXT NOT NULL                   -- JSON
+);
+CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit(ts DESC);
 ";
 
 const SCHEMA_V3: &str = "
@@ -112,6 +157,8 @@ pub struct Message {
 pub enum Source {
     Live,
     Backfill,
+    /// Sent by the pilot through the daemon (approved drafts, command replies).
+    Pilot,
 }
 
 impl Source {
@@ -119,6 +166,7 @@ impl Source {
         match self {
             Source::Live => "live",
             Source::Backfill => "backfill",
+            Source::Pilot => "pilot",
         }
     }
 }
@@ -167,6 +215,9 @@ impl Db {
         }
         if version < 3 {
             conn.execute_batch(&format!("BEGIN; {SCHEMA_V3} PRAGMA user_version = 3; COMMIT;"))?;
+        }
+        if version < 4 {
+            conn.execute_batch(&format!("BEGIN; {SCHEMA_V4} PRAGMA user_version = 4; COMMIT;"))?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Self { conn })
@@ -428,18 +479,18 @@ impl Db {
     /// total count.
     pub fn messages_after(&self, chat_jid: &str, after_ts: i64, limit: usize) -> Result<(Vec<Message>, i64)> {
         let total: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM messages WHERE chat_jid = ?1 AND timestamp > ?2",
+            &format!("SELECT COUNT(*) FROM messages WHERE chat_jid = ?1 AND timestamp > ?2 AND {NOT_CONVERSATION}"),
             params![chat_jid, after_ts],
             |r| r.get(0),
         )?;
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT * FROM (
                  SELECT message_id, chat_jid, sender_jid, sender_name, from_me, kind,
                         CASE WHEN revoked = 1 THEN '[deleted]' ELSE text END, media_path, timestamp, rowid
-                 FROM messages WHERE chat_jid = ?1 AND timestamp > ?2
+                 FROM messages WHERE chat_jid = ?1 AND timestamp > ?2 AND {NOT_CONVERSATION}
                  ORDER BY timestamp DESC, rowid DESC LIMIT ?3
-             ) ORDER BY timestamp ASC, rowid ASC",
-        )?;
+             ) ORDER BY timestamp ASC, rowid ASC"
+        ))?;
         let rows = stmt.query_map(params![chat_jid, after_ts, limit as i64], message_row)?;
         Ok((rows.collect::<std::result::Result<_, _>>()?, total))
     }
@@ -566,6 +617,141 @@ impl Db {
         Ok(self.conn.query_row("PRAGMA data_version", [], |r| r.get(0))?)
     }
 
+    // ---- drafts ------------------------------------------------------------------------
+
+    /// Store a new pending draft; older pending drafts of the chat become `superseded`.
+    pub fn insert_draft(
+        &mut self,
+        chat_jid: &str,
+        reply_to: Option<&str>,
+        text: &str,
+        source: &str,
+        instruction: Option<&str>,
+    ) -> Result<i64> {
+        let tx = self.conn.transaction()?;
+        let now = now_secs();
+        tx.execute(
+            "UPDATE drafts SET status = 'superseded', updated_at = ?2 WHERE chat_jid = ?1 AND status = 'pending'",
+            params![chat_jid, now],
+        )?;
+        tx.execute(
+            "INSERT INTO drafts (chat_jid, reply_to, text, source, instruction, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?6)",
+            params![chat_jid, reply_to, text, source, instruction, now],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Retire the chat's pending drafts (the conversation moved on).
+    pub fn supersede_drafts(&mut self, chat_jid: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE drafts SET status = 'superseded', updated_at = ?2 WHERE chat_jid = ?1 AND status = 'pending'",
+            params![chat_jid, now_secs()],
+        )?;
+        Ok(())
+    }
+
+    pub fn draft(&self, id: i64) -> Result<Option<DraftRow>> {
+        Ok(self
+            .conn
+            .query_row(&format!("SELECT {DRAFT_COLUMNS} FROM drafts WHERE id = ?1"), params![id], draft_row)
+            .optional()?)
+    }
+
+    /// The chat's pending draft, if any.
+    pub fn pending_draft(&self, chat_jid: &str) -> Result<Option<DraftRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {DRAFT_COLUMNS} FROM drafts WHERE chat_jid = ?1 AND status = 'pending' ORDER BY id DESC LIMIT 1"
+                ),
+                params![chat_jid],
+                draft_row,
+            )
+            .optional()?)
+    }
+
+    pub fn discard_draft(&mut self, id: i64) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE drafts SET status = 'discarded', updated_at = ?2 WHERE id = ?1 AND status = 'pending'",
+            params![id, now_secs()],
+        )? > 0)
+    }
+
+    /// Mark a draft as sent with the text that was actually sent.
+    pub fn mark_draft_sent(&mut self, id: i64, text: &str, message_id: &str) -> Result<()> {
+        let now = now_secs();
+        self.conn.execute(
+            "UPDATE drafts SET status = 'sent', text = ?2, sent_message_id = ?3, sent_at = ?4, updated_at = ?4
+             WHERE id = ?1",
+            params![id, text, message_id, now],
+        )?;
+        Ok(())
+    }
+
+    // ---- commands, bot messages, audit --------------------------------------------------
+
+    /// Record a command message. Returns `false` if it was seen before (never run twice).
+    pub fn claim_command(&mut self, message_id: &str, chat_jid: &str, sender_jid: &str, command: &str, args: &str) -> Result<bool> {
+        Ok(self.conn.execute(
+            "INSERT OR IGNORE INTO commands (message_id, chat_jid, sender_jid, command, args, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6)",
+            params![message_id, chat_jid, sender_jid, command, args, now_secs()],
+        )? > 0)
+    }
+
+    pub fn finish_command(&mut self, message_id: &str, status: &str, reply: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE commands SET status = ?2, reply = ?3 WHERE message_id = ?1",
+            params![message_id, status, reply],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_bot_message(&self, message_id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_messages WHERE message_id = ?1)",
+            params![message_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn add_bot_message(&mut self, message_id: &str, chat_jid: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO bot_messages (message_id, chat_jid, created_at) VALUES (?1, ?2, ?3)",
+            params![message_id, chat_jid, now_secs()],
+        )?;
+        Ok(())
+    }
+
+    pub fn audit(&mut self, kind: &str, chat_jid: Option<&str>, detail: &serde_json::Value) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO audit (ts, kind, chat_jid, detail) VALUES (?1, ?2, ?3, ?4)",
+            params![now_secs(), kind, chat_jid, detail.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Chats whose name contains `query` (case-insensitive) or whose JID contains it,
+    /// most recently active first.
+    pub fn find_chats(&self, query: &str, limit: usize) -> Result<Vec<ChatRow>> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {CHAT_COLUMNS} FROM chats
+             WHERE last_message_at > 0 AND (lower(COALESCE(name, '')) LIKE ?1 ESCAPE '\\' OR chat_jid LIKE ?1 ESCAPE '\\')
+             ORDER BY last_message_at DESC LIMIT ?2"
+        ))?;
+        let pattern = format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+        let rows = stmt.query_map(params![pattern, limit as i64], chat_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     // ---- LLM usage ----------------------------------------------------------------------
 
     pub fn record_usage(&mut self, day: &str, prompt_tokens: u64, completion_tokens: u64, usd: f64) -> Result<()> {
@@ -644,6 +830,7 @@ impl Db {
             tx.execute("UPDATE messages SET chat_jid = ?2 WHERE chat_jid = ?1", params![alias, canonical])?;
             tx.execute("UPDATE messages SET sender_jid = ?2 WHERE sender_jid = ?1", params![alias, canonical])?;
             tx.execute("UPDATE summaries SET chat_jid = ?2 WHERE chat_jid = ?1", params![alias, canonical])?;
+            tx.execute("UPDATE drafts SET chat_jid = ?2 WHERE chat_jid = ?1", params![alias, canonical])?;
             // Fold the alias chat into the canonical one; the canonical side wins where both
             // have a value. Triage runs again over the merged history.
             tx.execute(
@@ -712,6 +899,38 @@ pub struct ChatRow {
     /// Newest message timestamp the owner has viewed in the UI.
     pub last_seen_at: i64,
 }
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DraftRow {
+    pub id: i64,
+    pub chat_jid: String,
+    pub reply_to: Option<String>,
+    pub text: String,
+    pub source: String,
+    pub instruction: Option<String>,
+    pub status: String,
+    pub created_at: i64,
+}
+
+const DRAFT_COLUMNS: &str = "id, chat_jid, reply_to, text, source, instruction, status, created_at";
+
+fn draft_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DraftRow> {
+    Ok(DraftRow {
+        id: r.get(0)?,
+        chat_jid: r.get(1)?,
+        reply_to: r.get(2)?,
+        text: r.get(3)?,
+        source: r.get(4)?,
+        instruction: r.get(5)?,
+        status: r.get(6)?,
+        created_at: r.get(7)?,
+    })
+}
+
+/// SQL filter for `messages`: drop WhatsApp commands and the pilot's own replies, which are
+/// not conversation.
+const NOT_CONVERSATION: &str = "message_id NOT IN (SELECT message_id FROM bot_messages)
+    AND message_id NOT IN (SELECT message_id FROM commands)";
 
 const CHAT_COLUMNS: &str = "chat_jid, name, is_group, last_message_at, project_id, project_source,
     project_confidence, suggested_project_id, suggested_confidence, intent, last_triaged_at, last_triaged_ts, last_seen_at";

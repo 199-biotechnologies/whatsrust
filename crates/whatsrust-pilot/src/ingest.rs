@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tracing::{debug, info, warn};
 
+use crate::commands::CommandMsg;
 use crate::config::{bare_jid, normalize_jid, Config, ConfigHandle};
 use crate::db::{now_secs, Db, Message, Source};
 use crate::http::{DaemonClient, SseEvent};
@@ -171,6 +172,8 @@ pub struct Ingest {
     db: Db,
     /// Chats with new messages go here for triage.
     notify: Option<Sender<String>>,
+    /// Live messages that look like `/commands` go here.
+    commands: Option<Sender<CommandMsg>>,
 }
 
 impl Ingest {
@@ -179,7 +182,13 @@ impl Ingest {
             let c = cfg.current();
             DaemonClient::new(&c.pilot.whatsrust_url, c.whatsrust_token())?
         };
-        Ok(Self { cfg, client, db, notify: None })
+        Ok(Self { cfg, client, db, notify: None, commands: None })
+    }
+
+    /// Pass live `/command` messages to the commands worker.
+    pub fn with_commands(mut self, commands: Sender<CommandMsg>) -> Self {
+        self.commands = Some(commands);
+        self
     }
 
     /// Report chats with new messages to the triage worker.
@@ -246,7 +255,14 @@ impl Ingest {
                         self.db.set_chat_name(&m.chat_jid, name)?;
                     }
                 }
-                self.store(&m, Source::Live, &cfg)
+                let new = self.store(&m, Source::Live, &cfg)?;
+                // Commands only from live messages: backfill must never re-run them.
+                if let (true, Some(tx)) = (new, &self.commands) {
+                    if let Some(cmd) = CommandMsg::from_message(&m) {
+                        let _ = tx.send(cmd);
+                    }
+                }
+                Ok(new)
             }
             Action::Edit { target_id, new_text } => self.db.apply_edit(&target_id, &new_text),
             Action::Revoke { target_id } => self.db.apply_revoke(&target_id),

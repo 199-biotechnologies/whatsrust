@@ -8,7 +8,8 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
-use crate::config::LlmSection;
+use crate::config::{Config, LlmSection};
+use crate::db::{now_secs, Db};
 
 /// A parsed JSON reply and what it cost.
 #[derive(Debug, Clone)]
@@ -20,7 +21,7 @@ pub struct LlmReply {
 }
 
 /// Something that answers a system + user prompt with a JSON object.
-pub trait Llm {
+pub trait Llm: Send {
     fn complete_json(&self, system: &str, user: &str) -> Result<LlmReply>;
 }
 
@@ -95,6 +96,20 @@ impl Llm for OpenAiCompat {
         }
         parse_completion(&text, &self.model)
     }
+}
+
+/// A client for the configured endpoint, or an error naming the missing key.
+pub fn from_config(cfg: &Config) -> Result<OpenAiCompat> {
+    let key = cfg.llm_api_key().with_context(|| {
+        format!("no LLM API key: set {} in the environment or in a .env file", cfg.llm.api_key_env)
+    })?;
+    Ok(OpenAiCompat::new(&cfg.llm, key))
+}
+
+/// Add a call's tokens (and cost, when priced) to today's usage.
+pub fn record_usage(db: &mut Db, cfg: &Config, reply: &LlmReply) -> Result<()> {
+    let usd = cfg.llm.cost_usd(reply.prompt_tokens, reply.completion_tokens).unwrap_or(0.0);
+    db.record_usage(&crate::triage::utc_day(now_secs()), reply.prompt_tokens, reply.completion_tokens, usd)
 }
 
 /// Parse a chat completions response whose message content is a JSON object.
