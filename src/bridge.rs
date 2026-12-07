@@ -2669,6 +2669,8 @@ async fn handle_event(
                     dedup.mark_done(&info.id);
                     debug!(
                         message_kind = message_kind(&msg),
+                        protocol_type = ?msg.protocol_message.as_ref().and_then(|p| p.r#type),
+                        secret_enc_type = ?msg.secret_encrypted_message.as_ref().and_then(|s| s.secret_enc_type),
                         chat = %info.source.chat,
                         sender = %sender,
                         "unhandled inbound message type"
@@ -4132,6 +4134,8 @@ fn message_kind(msg: &wa::Message) -> &'static str {
         "location"
     } else if msg.contact_message.is_some() || msg.contacts_array_message.is_some() {
         "contact"
+    } else if msg.secret_encrypted_message.is_some() {
+        "secret_encrypted"
     } else {
         "other"
     }
