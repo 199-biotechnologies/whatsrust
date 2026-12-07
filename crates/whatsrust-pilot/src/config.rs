@@ -512,6 +512,23 @@ impl Config {
         self.pilot.owner_jids.iter().any(|o| same_user(o, jid))
     }
 
+    /// The owner's chat with themself (their phone JID), where command replies go.
+    pub fn self_chat(&self) -> String {
+        let jids = &self.pilot.owner_jids;
+        let jid = jids.iter().find(|j| j.ends_with("@s.whatsapp.net")).or(jids.first());
+        jid.map(|j| bare_jid(j)).unwrap_or_default()
+    }
+
+    /// May `sender` run `command`? The owner may run every command; others need a
+    /// `[[senders]]` entry that allows it.
+    pub fn sender_allows(&self, sender: &str, command: &str) -> bool {
+        self.is_owner(sender)
+            || self
+                .senders
+                .iter()
+                .any(|s| same_user(&s.jid, sender) && s.allow.iter().any(|a| a == command))
+    }
+
     /// The LLM API key: the environment variable named by `llm.api_key_env`, else the same
     /// key in a `.env` file next to the config, else in the working directory.
     pub fn llm_api_key(&self) -> Option<String> {

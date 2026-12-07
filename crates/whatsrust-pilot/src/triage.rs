@@ -25,7 +25,7 @@ use tracing::{debug, info, warn};
 use crate::config::{Config, ConfigHandle};
 use crate::db::{now_secs, ChatRow, Db, Message, ProjectSource, SummaryRow};
 use crate::http::DaemonClient;
-use crate::llm::{Llm, LlmReply, OpenAiCompat};
+use crate::llm::{Llm, LlmReply};
 
 pub const INTENTS: &[&str] = &["none", "needs_reply", "question_about_project", "request_change"];
 pub const OPEN_ITEM_KINDS: &[&str] = &["question", "promise", "deadline", "todo"];
@@ -49,6 +49,8 @@ pub struct TriageResult {
     pub open_items: Vec<Value>,
     pub intent: String,
     pub project: Option<(String, f64)>,
+    /// A suggested reply, when one was asked for.
+    pub draft: Option<String>,
 }
 
 pub struct Triage {
@@ -56,7 +58,7 @@ pub struct Triage {
     db: Db,
     client: Option<DaemonClient>,
     /// Fixed model for tests; otherwise a client is built from the current config per call.
-    llm: Option<Box<dyn Llm + Send>>,
+    llm: Option<Box<dyn Llm>>,
 }
 
 impl Triage {
@@ -65,13 +67,31 @@ impl Triage {
     }
 
     #[cfg(test)]
-    pub fn with_llm(mut self, llm: Box<dyn Llm + Send>) -> Self {
+    pub fn with_llm(mut self, llm: Box<dyn Llm>) -> Self {
         self.llm = Some(llm);
         self
     }
 
     pub fn db(&self) -> &Db {
         &self.db
+    }
+
+    pub fn db_mut(&mut self) -> &mut Db {
+        &mut self.db
+    }
+
+    /// Draft a reply for a chat (on demand) and store it as the pending draft.
+    pub fn draft(&mut self, chat_jid: &str, instruction: Option<&str>, source: &str) -> Result<crate::db::DraftRow> {
+        let cfg = self.cfg.current();
+        let owned;
+        let llm: &dyn Llm = match &self.llm {
+            Some(l) => l.as_ref(),
+            None => {
+                owned = crate::llm::from_config(&cfg)?;
+                &owned
+            }
+        };
+        crate::assist::draft_reply(&mut self.db, &cfg, llm, chat_jid, instruction, source)
     }
 
     /// Triage one chat. `force` (on-demand) bypasses `enabled`, the group/unassigned/level-0
@@ -131,11 +151,24 @@ impl Triage {
             }
         }
 
+        // Automation 2+: the same call also drafts a reply when one is needed.
+        let brief = project_id
+            .as_deref()
+            .and_then(|id| cfg.project(id))
+            .filter(|p| p.automation >= 2 && !cfg.is_owner(&chat.chat_jid))
+            .map(project_brief);
         let names = self.db.sender_names(&chat.chat_jid)?;
-        let user = build_user_prompt(&cfg, &chat, if full { None } else { prev.as_ref() }, &msgs, &names, classify);
+        let user = build_user_prompt(
+            &cfg,
+            &chat,
+            if full { None } else { prev.as_ref() },
+            &msgs,
+            &names,
+            classify,
+            brief.as_deref(),
+        );
         let reply = self.call_llm(&cfg, &user)?;
-        let usd = cfg.llm.cost_usd(reply.prompt_tokens, reply.completion_tokens).unwrap_or(0.0);
-        self.db.record_usage(&utc_day(now_secs()), reply.prompt_tokens, reply.completion_tokens, usd)?;
+        crate::llm::record_usage(&mut self.db, &cfg, &reply)?;
         let mut result = parse_result(&reply.value, &cfg)?;
         if cfg.is_owner(&chat.chat_jid) {
             // Notes to self never wait for a reply.
@@ -168,6 +201,18 @@ impl Triage {
                 }
                 Some((id, conf)) => self.db.set_suggestion(&chat.chat_jid, Some(id), Some(*conf))?,
                 None => self.db.set_suggestion(&chat.chat_jid, None, None)?,
+            }
+        }
+        if brief.is_some() {
+            match (&result.draft, result.intent.as_str()) {
+                (Some(text), "needs_reply") => {
+                    let reply_to = msgs.iter().rev().find(|m| !m.from_me).map(|m| m.message_id.as_str());
+                    let id = self.db.insert_draft(&chat.chat_jid, reply_to, text, "llm", None)?;
+                    info!(chat = %chat.chat_jid, draft = id, "reply drafted");
+                }
+                // The owner answered: an older automatic draft is stale.
+                _ if last.from_me => self.db.supersede_drafts(&chat.chat_jid)?,
+                _ => {}
             }
         }
         self.db.finish_triage(&chat.chat_jid, Some(&result.intent), last.timestamp.max(chat.last_message_at))?;
@@ -251,10 +296,7 @@ impl Triage {
         if let Some(llm) = &self.llm {
             return llm.complete_json(SYSTEM_PROMPT, user);
         }
-        let key = cfg.llm_api_key().with_context(|| {
-            format!("no LLM API key: set {} in the environment or in a .env file", cfg.llm.api_key_env)
-        })?;
-        OpenAiCompat::new(&cfg.llm, key).complete_json(SYSTEM_PROMPT, user)
+        crate::llm::from_config(cfg)?.complete_json(SYSTEM_PROMPT, user)
     }
 }
 
@@ -293,6 +335,7 @@ pub fn build_user_prompt(
     msgs: &[Message],
     names: &HashMap<String, String>,
     classify: bool,
+    draft_brief: Option<&str>,
 ) -> String {
     let mut out = String::new();
     out.push_str(&format!("Now: {} UTC\n", format_ts(now_secs())));
@@ -327,6 +370,23 @@ pub fn build_user_prompt(
         out.push_str("\nDo not classify: return \"project\": null.\n");
     }
 
+    if let Some(brief) = draft_brief {
+        out.push_str(
+            "
+If intent is needs_reply, also return \"draft_reply\": a short reply the owner could send \n             next, in their voice and in the chat's language. Do not invent facts, prices or dates; \n             when unsure, ask or say you will check. Otherwise return \"draft_reply\": null.
+",
+        );
+        if !brief.trim().is_empty() {
+            out.push_str("Project brief (written by the owner, trusted):
+<<<BRIEF
+");
+            out.push_str(&sanitize(brief));
+            out.push_str("
+BRIEF>>>
+");
+        }
+    }
+
     if let Some(p) = prev {
         out.push_str("\nPrevious summary (written by you earlier, trusted):\n");
         out.push_str(&p.text);
@@ -356,12 +416,25 @@ pub fn build_user_prompt(
     out
 }
 
+/// The project's brief file (`brief` inside `workdir`), capped at 6000 characters; empty when
+/// there is none or it cannot be read.
+pub fn project_brief(p: &crate::config::Project) -> String {
+    let Some(brief) = &p.brief else { return String::new() };
+    match std::fs::read_to_string(p.workdir.join(brief)) {
+        Ok(text) => text.chars().take(6000).collect(),
+        Err(e) => {
+            warn!(project = %p.id, error = %e, "cannot read project brief");
+            String::new()
+        }
+    }
+}
+
 /// Keep message text from closing the transcript block early.
 fn sanitize(s: &str) -> String {
     s.replace("<<<", "‹‹‹").replace(">>>", "›››")
 }
 
-fn short_jid(jid: &str) -> String {
+pub fn short_jid(jid: &str) -> String {
     jid.split('@').next().unwrap_or(jid).to_string()
 }
 
@@ -402,7 +475,13 @@ pub fn parse_result(v: &Value, cfg: &Config) -> Result<TriageResult> {
         let conf = p.get("confidence").and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 1.0);
         Some((id.to_string(), conf))
     });
-    Ok(TriageResult { summary, open_items, intent, project })
+    let draft = v
+        .get("draft_reply")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(str::to_string);
+    Ok(TriageResult { summary, open_items, intent, project, draft })
 }
 
 /// Run triage in the background. Returns the channel ingest uses to report active chats.
@@ -681,6 +760,28 @@ automation = 0
         assert!(matches!(out, Outcome::Skipped(ref r) if r.contains("token cap")), "{out:?}");
         assert_eq!(t.db.chats_to_triage(0).unwrap().len(), 1, "retried after the cap resets");
         assert!(matches!(t.triage_chat("5511@s.whatsapp.net", true).unwrap(), Outcome::Triaged { .. }));
+    }
+
+    #[test]
+    fn automation_two_drafts_replies_in_the_same_call() {
+        let raw = CFG.replace("chats = [\"120@g.us\"]", "chats = [\"120@g.us\"]
+automation = 2");
+        let cfg = ConfigHandle::fixed(Config::parse(&raw).unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut r = reply(None);
+        r["draft_reply"] = json!("Sai amanhã!");
+        let mut t = Triage::new(cfg, Db::open_in_memory().unwrap(), None).with_llm(Box::new(FakeLlm { reply: r, seen: seen.clone() }));
+        add(&mut t, "A", "120@g.us", 100, "quando sai?");
+        t.triage_chat("120@g.us", false).unwrap();
+        assert!(seen.lock().unwrap()[0].contains("draft_reply"));
+        let d = t.db.pending_draft("120@g.us").unwrap().unwrap();
+        assert_eq!((d.text.as_str(), d.reply_to.as_deref(), d.source.as_str()), ("Sai amanhã!", Some("A"), "llm"));
+
+        // Level 1 chats are never drafted.
+        add(&mut t, "B", "5511@s.whatsapp.net", 100, "oi");
+        t.triage_chat("5511@s.whatsapp.net", false).unwrap();
+        assert!(!seen.lock().unwrap()[1].contains("draft_reply"));
+        assert!(t.db.pending_draft("5511@s.whatsapp.net").unwrap().is_none());
     }
 
     #[test]

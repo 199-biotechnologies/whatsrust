@@ -182,3 +182,15 @@ select, .btn {
   .side { width: 100%; border-left: 0; border-top: 1px solid var(--line); }
   .msg { max-width: 90%; }
 }
+
+.composer { border-bottom: 1px solid var(--line); padding-bottom: 12px; }
+.reply-text, .instruction {
+  width: 100%; font: inherit; color: var(--text); background: var(--bg);
+  border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; margin-top: 6px;
+}
+.reply-text { resize: vertical; min-height: 84px; }
+.instruction { font-size: 12px; }
+.compose-actions { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+.btn.primary { background: var(--accent); color: #fff; border-color: transparent; }
+.btn.primary:hover { filter: brightness(1.08); }
+.compose-status { margin-top: 6px; min-height: 1em; }

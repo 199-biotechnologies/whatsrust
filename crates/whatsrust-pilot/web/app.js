@@ -12,6 +12,8 @@ const state = {
   inbox: null,
   route: { view: "inbox" },
   chat: null,
+  // Text being edited in the reply box survives live refreshes until sent or discarded.
+  compose: { jid: null, text: "", dirty: false },
   collapsed: new Set(JSON.parse(localStorage.getItem("collapsed") || "[]")),
 };
 
@@ -226,6 +228,7 @@ function renderChat(data, scrollTop) {
   const side = h(
     "div",
     { class: "side" },
+    composer(data),
     h("h3", {}, "Summary ", intentBadge(s ? s.intent : c.intent)),
     s
       ? [
@@ -286,6 +289,110 @@ async function loadOlder(jid) {
     ...data.messages.map(messageEl),
   );
   box.scrollTop = box.scrollHeight - prevHeight;
+}
+
+// ---- reply composer: drafts and Approve & Send ----------------------------------------
+
+function composer(data) {
+  const c = data.chat;
+  const d = data.draft;
+  if (state.compose.jid !== c.jid) state.compose = { jid: c.jid, text: "", dirty: false };
+  const text = state.compose.dirty ? state.compose.text : d ? d.text : "";
+
+  const area = h("textarea", {
+    class: "reply-text",
+    rows: "4",
+    placeholder: "Write a reply, or let the AI draft one",
+    "aria-label": "Reply",
+    oninput: (e) => {
+      state.compose.text = e.target.value;
+      state.compose.dirty = true;
+    },
+  });
+  area.value = text;
+  const instruction = h("input", {
+    class: "instruction",
+    type: "text",
+    placeholder: "Instruction for the AI (optional), e.g. say I will check tomorrow",
+    "aria-label": "Instruction for the AI",
+    oninput: (e) => (state.compose.instruction = e.target.value),
+  });
+  instruction.value = state.compose.instruction || "";
+  const status = h("div", { class: "muted small compose-status" });
+
+  const send = h("button", { class: "btn primary", onclick: () => sendReply(c, d, area, send, status) }, d ? "Approve & Send" : "Send");
+  const gen = h(
+    "button",
+    { class: "btn", onclick: () => generateDraft(c.jid, instruction.value, gen, status) },
+    d ? "Regenerate" : "Help me answer",
+  );
+  const discard = d ? h("button", { class: "btn", onclick: () => discardDraft(c.jid, d.id) }, "Discard") : null;
+
+  const origin = d
+    ? h(
+        "div",
+        { class: "muted small" },
+        `AI draft · ${fmtTime(d.created_at)}`,
+        d.instruction ? ` · “${d.instruction}”` : "",
+        state.compose.dirty ? " · edited" : "",
+      )
+    : null;
+
+  return h(
+    "section",
+    { class: "composer" },
+    h("h3", {}, d ? "Draft reply" : "Reply"),
+    origin,
+    area,
+    instruction,
+    h("div", { class: "compose-actions" }, send, gen, discard),
+    status,
+  );
+}
+
+async function sendReply(c, draft, area, btn, status) {
+  const text = area.value.trim();
+  if (!text) return;
+  // The click is the approval; the dialog guards against a stray click.
+  if (!confirm(`Send this message to ${chatName(c)}?\n\n${text}`)) return;
+  btn.disabled = true;
+  status.textContent = "Sending…";
+  try {
+    await api("/api/draft/send", { jid: c.jid, text, draft_id: draft ? draft.id : null });
+    state.compose = { jid: c.jid, text: "", dirty: false };
+    status.textContent = "Sent.";
+  } catch (e) {
+    status.textContent = "";
+    alert("Not sent: " + e.message);
+  } finally {
+    btn.disabled = false;
+    await Promise.all([loadChat(c.jid), loadInbox()]);
+  }
+}
+
+async function generateDraft(jid, instruction, btn, status) {
+  btn.disabled = true;
+  status.textContent = "Drafting…";
+  try {
+    await api("/api/draft/generate", { jid, instruction: instruction || null });
+    state.compose = { jid, text: "", dirty: false };
+  } catch (e) {
+    alert("Draft failed: " + e.message);
+  } finally {
+    btn.disabled = false;
+    status.textContent = "";
+    await loadChat(jid, { keepScroll: true });
+  }
+}
+
+async function discardDraft(jid, id) {
+  try {
+    await api("/api/draft/discard", { id });
+    state.compose = { jid, text: "", dirty: false };
+  } catch (e) {
+    alert(e.message);
+  }
+  await loadChat(jid, { keepScroll: true });
 }
 
 async function setProject(jid, project) {
@@ -464,7 +571,11 @@ function onChanged() {
   clearTimeout(refreshTimer);
   refreshTimer = setTimeout(() => {
     loadInbox();
-    if (state.route.view === "chat") loadChat(state.route.jid, { keepScroll: true });
+    if (state.route.view === "chat") {
+      // Re-rendering would steal focus from the reply box; wait until the owner leaves it.
+      if (composerFocused()) state.refreshAfterBlur = true;
+      else loadChat(state.route.jid, { keepScroll: true });
+    }
     if (state.route.view === "usage") renderUsage();
   }, 400);
 }
@@ -476,6 +587,21 @@ function connectEvents() {
   es.addEventListener("error", () => live.classList.remove("on"));
   es.addEventListener("changed", onChanged);
 }
+
+function composerFocused() {
+  const el = document.activeElement;
+  return !!(el && el.closest && el.closest(".composer"));
+}
+
+document.addEventListener("focusout", () => {
+  // focusout fires before the next element gets focus; check once it has.
+  setTimeout(() => {
+    if (state.refreshAfterBlur && !composerFocused() && state.route.view === "chat") {
+      state.refreshAfterBlur = false;
+      loadChat(state.route.jid, { keepScroll: true });
+    }
+  }, 0);
+});
 
 window.addEventListener("hashchange", route);
 document.addEventListener("DOMContentLoaded", () => {

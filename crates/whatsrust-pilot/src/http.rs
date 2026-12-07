@@ -75,6 +75,36 @@ impl DaemonClient {
         serde_json::from_slice(body).with_context(|| format!("GET {path}: response is not JSON"))
     }
 
+    /// POST a JSON body and parse the JSON response.
+    pub fn post_json(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
+        let body = body.to_string();
+        let mut stream = self.connect(Duration::from_secs(60))?;
+        let head = self.request_head("POST", path, "application/json");
+        let head = head.replacen(
+            "Connection: close\r\n",
+            &format!("Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n", body.len()),
+            1,
+        );
+        stream.write_all(head.as_bytes())?;
+        stream.write_all(body.as_bytes())?;
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).with_context(|| format!("reading response for {path}"))?;
+        let (status, resp) = split_response(&raw)?;
+        if !(200..300).contains(&status) {
+            bail!("POST {path} returned HTTP {status}: {}", String::from_utf8_lossy(resp).trim());
+        }
+        serde_json::from_slice(resp).with_context(|| format!("POST {path}: response is not JSON"))
+    }
+
+    /// Send a text message and wait for WhatsApp to accept it. Returns the message id.
+    pub fn send_text(&self, jid: &str, text: &str) -> Result<String> {
+        let v = self.post_json("/api/send?sync=true", &serde_json::json!({ "jid": jid, "text": text }))?;
+        v.get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("daemon accepted the message but returned no id: {v}"))
+    }
+
     /// Open `/api/events` and call `on_event` for every event until the stream ends,
     /// errors, or stays silent for longer than `idle` (the daemon sends heartbeats every 30s).
     pub fn stream_events(&self, idle: Duration, mut on_event: impl FnMut(SseEvent)) -> Result<()> {
