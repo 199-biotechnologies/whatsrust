@@ -804,7 +804,6 @@ pub struct WhatsAppBridge {
     /// Cached group metadata (TTL-based, invalidated on group mutation).
     group_cache: GroupCacheHandle,
     transcription_queue: Arc<crate::transcribe::TranscriptionQueue>,
-    triage_engine: Arc<crate::triage::TriageEngine>,
 }
 
 impl WhatsAppBridge {
@@ -843,11 +842,6 @@ impl WhatsAppBridge {
         let st = store.clone();
         let gc = group_cache.clone();
         let transcription_queue = Arc::new(crate::transcribe::TranscriptionQueue::new());
-        let triage_engine = crate::triage::TriageEngine::start(
-            store.clone(),
-            event_tx.clone(),
-            transcription_queue.clone(),
-        );
         tokio::spawn(async move {
             if let Err(e) =
                 run_bridge(config, inbound_tx, state_tx, qr_tx, cancel_clone, ch, rr, mc, met, sp, sub_pres, on, et, st, gc).await
@@ -871,7 +865,6 @@ impl WhatsAppBridge {
             event_tx,
             group_cache,
             transcription_queue,
-            triage_engine,
         }
     }
 
@@ -1252,8 +1245,42 @@ impl WhatsAppBridge {
         &self.transcription_queue
     }
 
-    pub fn triage_engine(&self) -> &Arc<crate::triage::TriageEngine> {
-        &self.triage_engine
+    /// Assign or remove a locally defined label on a chat and broadcast a `LabelUpdate`.
+    ///
+    /// `tag` is either an existing label id (`tag:<name>` or a numeric WhatsApp label id)
+    /// or a free-form name, which becomes the local label id `tag:<lowercased name>`.
+    /// Local labels live only in this bridge's database; they are not synced to WhatsApp.
+    pub async fn assign_local_label(
+        &self,
+        chat_jid: &str,
+        tag: &str,
+        color: Option<i32>,
+        labeled: bool,
+    ) -> Result<Vec<crate::storage::LabelRow>> {
+        let label_id = if tag.starts_with("tag:") || tag.chars().all(|c| c.is_ascii_digit()) {
+            tag.to_string()
+        } else {
+            format!("tag:{}", tag.to_lowercase())
+        };
+        let label_row = if labeled {
+            Some(
+                self.store
+                    .upsert_label(&label_id, tag, color.unwrap_or(1), "local")
+                    .await?,
+            )
+        } else {
+            None
+        };
+        self.store.set_chat_label(chat_jid, &label_id, labeled).await?;
+        let _ = self.event_tx.send(Arc::new(crate::bridge_events::BridgeEvent::LabelUpdate(
+            crate::bridge_events::LabelUpdateEvent {
+                label_id,
+                chat_jid: Some(chat_jid.to_string()),
+                labeled: Some(labeled),
+                label: label_row,
+            },
+        )));
+        Ok(self.store.get_chat_labels(chat_jid).await?)
     }
 
     /// Download media bytes and suggested filename for a cached message.
@@ -3100,11 +3127,6 @@ async fn handle_event(
                             label: None,
                         },
                     )));
-                    if let Ok(Some(triage_row)) = st.get_chat_triage(&chat_jid).await {
-                        let _ = et.send(Arc::new(crate::bridge_events::BridgeEvent::TriageUpdate(
-                            Box::new(triage_row),
-                        )));
-                    }
                 }
             });
         }

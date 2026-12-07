@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use crate::bridge::WhatsAppInbound;
-use crate::storage::{ChatTriageRow, LabelRow};
+use crate::storage::LabelRow;
 
 /// Capacity of the broadcast channel. Slow receivers that fall behind
 /// this many events will get `Lagged` and should reconnect.
@@ -29,8 +29,6 @@ pub enum BridgeEvent {
     OutboundStatus(OutboundStatusEvent),
     /// WhatsApp or local label/tag definition or chat association changed.
     LabelUpdate(LabelUpdateEvent),
-    /// AI triage or CLI subprocess agent state updated for a chat.
-    TriageUpdate(Box<ChatTriageRow>),
     /// Periodic heartbeat for keepalive (SSE clients).
     Heartbeat,
 }
