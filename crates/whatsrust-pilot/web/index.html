@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>whatsrust pilot</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="#/">whatsrust <span>pilot</span></a>
+  <nav>
+    <a href="#/" data-nav="inbox">Inbox</a>
+    <a href="#/usage" data-nav="usage">Usage</a>
+    <a href="#/settings" data-nav="settings">Settings</a>
+  </nav>
+  <span id="live" class="live" title="Live updates">●</span>
+</header>
+<div class="layout">
+  <aside id="sidebar">
+    <div class="filters">
+      <input id="search" type="search" placeholder="Search chats" autocomplete="off">
+      <label class="toggle"><input id="only-attention" type="checkbox"> Needs attention</label>
+    </div>
+    <div id="inbox" class="inbox"><p class="muted pad">Loading…</p></div>
+  </aside>
+  <main id="main"><p class="muted pad">Pick a chat.</p></main>
+</div>
+</body>
+</html>
