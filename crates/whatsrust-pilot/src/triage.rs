@@ -94,6 +94,20 @@ impl Triage {
         crate::assist::draft_reply(&mut self.db, &cfg, llm, chat_jid, instruction, source)
     }
 
+    /// Summarize the period of a chat since `since_ts` (on demand, not stored).
+    pub fn recap(&mut self, chat_jid: &str, since_ts: i64) -> Result<crate::assist::Recap> {
+        let cfg = self.cfg.current();
+        let owned;
+        let llm: &dyn Llm = match &self.llm {
+            Some(l) => l.as_ref(),
+            None => {
+                owned = crate::llm::from_config(&cfg)?;
+                &owned
+            }
+        };
+        crate::assist::recap(&mut self.db, &cfg, llm, chat_jid, since_ts)
+    }
+
     /// Triage one chat. `force` (on-demand) bypasses `enabled`, the group/unassigned/level-0
     /// filters and the daily cap, and summarizes even when nothing is new.
     pub fn triage_chat(&mut self, chat_jid: &str, force: bool) -> Result<Outcome> {

@@ -257,6 +257,36 @@ impl Web {
                     Err(e) => Response::error(502, format!("{e:#}")),
                 }
             }
+            ("POST", "/api/chat/recap") => {
+                let body = json_body(req)?;
+                let db = self.db(&cfg)?;
+                let jid = chat_param(&db, body.get("jid").and_then(Value::as_str))?;
+                let days = body.get("days").and_then(Value::as_i64).unwrap_or(3);
+                if !(1..=90).contains(&days) {
+                    return Ok(Response::error(400, "days must be between 1 and 90"));
+                }
+                if db.chat(&jid)?.is_none() {
+                    return Ok(Response::error(404, format!("unknown chat {jid}")));
+                }
+                let since = now_secs() - days * 86_400;
+                let mut triage = Triage::new(self.cfg.clone(), db, None);
+                match triage.recap(&jid, since) {
+                    Ok(r) => Response::ok(json!({
+                        "days": days,
+                        "since": since,
+                        "text": r.text,
+                        "open_items": r.open_items,
+                        "messages": r.messages,
+                        "total": r.total,
+                    })),
+                    Err(e) => Response::error(502, format!("{e:#}")),
+                }
+            }
+            ("GET", "/api/digest") => {
+                let days = req.query.get("days").and_then(|d| d.parse().ok()).unwrap_or(1u32).clamp(1, 90);
+                let project = req.query.get("project").map(String::as_str).filter(|p| !p.is_empty() && *p != "all");
+                Response::ok(digest_json(&self.db(&cfg)?, &cfg, project, days)?)
+            }
             ("POST", "/api/draft/generate") => {
                 let body = json_body(req)?;
                 let db = self.db(&cfg)?;
@@ -376,6 +406,27 @@ pub fn inbox_json(db: &Db, cfg: &Config, days: u32) -> Result<Value> {
     }
     out.push(json!({ "project": null, "chats": groups.remove(&None).unwrap_or_default() }));
     Ok(json!({ "days": days, "groups": out }))
+}
+
+/// Chats active in the last `days` with their full summaries and open items, chats that need
+/// the owner first. `project`: `None` for all, `Some("unassigned")`, or a project id.
+pub fn digest_json(db: &Db, cfg: &Config, project: Option<&str>, days: u32) -> Result<Value> {
+    let since = now_secs() - i64::from(days) * 86_400;
+    let items = crate::assist::digest_items(db, cfg, project, since)?;
+    let mut chats = Vec::with_capacity(items.len());
+    for (c, s) in &items {
+        let mut v = chat_brief(db, c, s.as_ref())?;
+        v["attention"] = json!(crate::assist::needs_attention(c));
+        v["project"] = c.project_id.as_deref().map_or(Value::Null, |p| project_json(cfg, p));
+        v["open_items"] = s
+            .as_ref()
+            .and_then(|s| serde_json::from_str::<Value>(&s.open_items).ok())
+            .filter(Value::is_array)
+            .unwrap_or_else(|| json!([]));
+        chats.push(v);
+    }
+    let needs = items.iter().filter(|(c, _)| crate::assist::needs_attention(c)).count();
+    Ok(json!({ "days": days, "project": project, "needs": needs, "chats": chats }))
 }
 
 /// One chat: metadata, latest summary and a page of messages. Opening the newest page marks
