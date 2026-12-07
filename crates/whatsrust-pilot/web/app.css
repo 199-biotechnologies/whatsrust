@@ -194,3 +194,16 @@ select, .btn {
 .btn.primary { background: var(--accent); color: #fff; border-color: transparent; }
 .btn.primary:hover { filter: brightness(1.08); }
 .compose-status { margin-top: 6px; min-height: 1em; }
+
+/* period recap and digest */
+.controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
+.recap-box { border-top: 1px solid var(--line); margin-top: 14px; }
+.recap { margin-top: 8px; }
+.digest-card {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+  padding: 10px 14px; margin: 10px 0;
+}
+.digest-card.attention { border-left: 3px solid var(--accent); }
+.digest-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 6px; }
+.digest-head a { font-weight: 600; color: var(--text); text-decoration: none; }
+.digest-head a:hover { color: var(--accent); }

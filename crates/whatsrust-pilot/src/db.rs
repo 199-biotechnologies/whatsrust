@@ -200,7 +200,12 @@ impl Db {
     }
 
     fn init(conn: Connection) -> Result<Self> {
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        // Setting journal_mode counts as a change for other connections' `data_version`
+        // even when it is already WAL, which made every web request look like a write.
+        let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+        }
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -219,7 +224,11 @@ impl Db {
         if version < 4 {
             conn.execute_batch(&format!("BEGIN; {SCHEMA_V4} PRAGMA user_version = 4; COMMIT;"))?;
         }
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        // Only when something changed: writing user_version is a commit that bumps every other
+        // connection's `data_version`, which the web UI reads as "the database changed".
+        if version != SCHEMA_VERSION {
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
         Ok(Self { conn })
     }
 
@@ -1179,5 +1188,27 @@ mod tests {
         let db = Db::init(conn).unwrap();
         assert_eq!(db.chat("c@s.whatsapp.net").unwrap().unwrap().intent, None);
         assert_eq!(db.chats_to_triage(0).unwrap().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod data_version_tests {
+    use super::*;
+
+    // The web UI treats a data_version change as "reload": reads must not move it.
+    #[test]
+    fn opening_and_noop_updates_do_not_look_like_writes() {
+        let dir = std::env::temp_dir().join(format!("pilot-dv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.db");
+        let watcher = Db::open(&path).unwrap();
+        let v = watcher.data_version().unwrap();
+        let mut other = Db::open(&path).unwrap();
+        other.mark_seen("nobody@s.whatsapp.net", 5).unwrap();
+        assert_eq!(watcher.data_version().unwrap(), v, "open or no-op update bumped data_version");
+        other.set_chat_name("1@s.whatsapp.net", "Ana").unwrap();
+        assert_ne!(watcher.data_version().unwrap(), v, "real writes are still seen");
+        drop((watcher, other));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

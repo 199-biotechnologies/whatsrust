@@ -243,6 +243,7 @@ function renderChat(data, scrollTop) {
           ),
         ]
       : h("p", { class: "muted" }, "Not summarized yet. Use Re-triage to summarize now."),
+    recapBox(c.jid),
   );
 
   main.replaceChildren(h("div", { class: "chat" }, header, h("div", { class: "chat-body" }, msgs, side)));
@@ -289,6 +290,122 @@ async function loadOlder(jid) {
     ...data.messages.map(messageEl),
   );
   box.scrollTop = box.scrollHeight - prevHeight;
+}
+
+// ---- period recap: summarize only the last N days of a chat ---------------------------
+
+const PERIODS = [
+  [1, "Last 24 hours"],
+  [3, "Last 3 days"],
+  [7, "Last 7 days"],
+  [30, "Last 30 days"],
+];
+
+function periodSelect(value, onchange, label) {
+  return h(
+    "select",
+    { onchange: (e) => onchange(Number(e.target.value)), "aria-label": label },
+    PERIODS.map(([d, text]) => h("option", { value: d, selected: d === value }, text)),
+  );
+}
+
+// The recap of the open chat lives in state so live refreshes don't wipe it.
+function recapBox(jid) {
+  if (!state.recap || state.recap.jid !== jid) state.recap = { jid, days: 3, busy: false, data: null, error: null };
+  const r = state.recap;
+  const btn = h("button", { class: "btn", disabled: r.busy, onclick: () => runRecap(jid) }, r.busy ? "Summarizing…" : "Summarize");
+  const result = r.error
+    ? h("p", { class: "error small" }, r.error)
+    : r.data
+      ? h(
+          "div",
+          { class: "recap" },
+          h("p", { class: "summary" }, r.data.text),
+          r.data.open_items.length ? h("ul", { class: "open-items" }, r.data.open_items.map(openItem)) : null,
+          h(
+            "p",
+            { class: "muted small" },
+            `${r.data.total} message(s) since ${fmtTime(r.data.since)}` +
+              (r.data.messages < r.data.total ? ` · newest ${r.data.messages} used` : "") + " · not saved ",
+            h("button", { class: "link small", onclick: () => { r.data = null; loadChat(jid, { keepScroll: true }); } }, "clear"),
+          ),
+        )
+      : null;
+  return h(
+    "div",
+    { class: "recap-box" },
+    h("h3", {}, "Summarize a period"),
+    h("div", { class: "controls" }, periodSelect(r.days, (d) => { r.days = d; }, "Period"), btn),
+    result,
+  );
+}
+
+async function runRecap(jid) {
+  const r = state.recap;
+  r.busy = true;
+  r.error = null;
+  loadChat(jid, { keepScroll: true });
+  try {
+    r.data = await api("/api/chat/recap", { jid, days: r.days });
+  } catch (e) {
+    r.error = e.message;
+  } finally {
+    r.busy = false;
+    if (state.route.view === "chat" && state.route.jid === jid) loadChat(jid, { keepScroll: true });
+  }
+}
+
+// ---- digest: every active chat's summary on one page ----------------------------------
+
+async function renderDigest() {
+  const main = document.getElementById("main");
+  const opts = state.digest || (state.digest = { project: "all", days: 1 });
+  if (!state.inbox) await loadInbox();
+  const projects = ((state.inbox && state.inbox.groups) || []).map((g) => g.project).filter(Boolean);
+  const projectSelect = h(
+    "select",
+    { onchange: (e) => { opts.project = e.target.value; renderDigest(); }, "aria-label": "Project" },
+    h("option", { value: "all", selected: opts.project === "all" }, "All projects"),
+    projects.map((p) => h("option", { value: p.id, selected: opts.project === p.id }, p.name)),
+    h("option", { value: "unassigned", selected: opts.project === "unassigned" }, "Unassigned"),
+  );
+  const controls = h(
+    "div",
+    { class: "controls" },
+    projectSelect,
+    periodSelect(opts.days, (d) => { opts.days = d; renderDigest(); }, "Period"),
+  );
+  try {
+    const d = await api(`/api/digest?project=${encodeURIComponent(opts.project)}&days=${opts.days}`);
+    const cards = d.chats.map((c) =>
+      h(
+        "article",
+        { class: "digest-card" + (c.attention ? " attention" : "") },
+        h(
+          "div",
+          { class: "digest-head" },
+          h("a", { href: `#/chat/${encodeURIComponent(c.jid)}` }, (c.is_group ? "👥 " : "") + chatName(c)),
+          c.project ? h("span", { class: "badge" }, c.project.name) : null,
+          intentBadge(c.intent),
+          h("span", { class: "muted small" }, fmtTime(c.last_message_at)),
+        ),
+        c.summary ? h("p", { class: "summary" }, c.summary) : h("p", { class: "muted small" }, "Not summarized yet."),
+        c.open_items.length ? h("ul", { class: "open-items" }, c.open_items.map(openItem)) : null,
+      ),
+    );
+    main.replaceChildren(
+      h(
+        "div",
+        { class: "page" },
+        h("h2", {}, "Digest"),
+        controls,
+        h("p", { class: "muted" }, `${d.chats.length} chat(s) active · ${d.needs} need you. Built from the saved summaries; use Re-triage in a chat to refresh one.`),
+        cards.length ? cards : h("p", { class: "muted" }, "Nothing in that period."),
+      ),
+    );
+  } catch (e) {
+    main.replaceChildren(h("div", { class: "page" }, h("h2", {}, "Digest"), controls, h("p", { class: "error" }, e.message)));
+  }
 }
 
 // ---- reply composer: drafts and Approve & Send ----------------------------------------
@@ -547,6 +664,7 @@ function parseRoute() {
   if (hash.startsWith("chat/")) return { view: "chat", jid: decodeURIComponent(hash.slice(5)) };
   if (hash === "settings") return { view: "settings" };
   if (hash === "usage") return { view: "usage" };
+  if (hash === "digest") return { view: "digest" };
   return { view: "inbox" };
 }
 
@@ -562,6 +680,7 @@ function route() {
     loadChat(state.route.jid);
   } else if (state.route.view === "settings") renderSettings();
   else if (state.route.view === "usage") renderUsage();
+  else if (state.route.view === "digest") renderDigest();
   else main.replaceChildren(h("p", { class: "muted pad" }, "Pick a chat."));
   renderInbox();
 }
@@ -577,6 +696,7 @@ function onChanged() {
       else loadChat(state.route.jid, { keepScroll: true });
     }
     if (state.route.view === "usage") renderUsage();
+    if (state.route.view === "digest") renderDigest();
   }, 400);
 }
 
