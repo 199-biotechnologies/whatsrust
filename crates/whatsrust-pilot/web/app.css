@@ -207,3 +207,20 @@ select, .btn {
 .digest-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 6px; }
 .digest-head a { font-weight: 600; color: var(--text); text-decoration: none; }
 .digest-head a:hover { color: var(--accent); }
+
+/* agent jobs */
+.job-queued { background: var(--line); color: var(--muted); }
+.job-running { background: var(--accent); color: #fff; }
+.job-done { background: #1f9d55; color: #fff; }
+.job-failed { background: var(--danger); color: #fff; }
+.job-cancelled { background: var(--line); color: var(--muted); }
+.ask-input {
+  width: 100%; box-sizing: border-box; font: inherit; padding: 6px 8px; border-radius: 6px;
+  border: 1px solid var(--line); background: var(--panel); color: var(--text); resize: vertical;
+}
+.job-mini { list-style: none; padding: 0; margin: 8px 0 0; display: flex; flex-direction: column; gap: 4px; }
+.job-mini a { color: var(--text); }
+.answer { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; }
+.job-events { list-style: none; padding: 0; margin: 0; font-size: 13px; display: flex; flex-direction: column; gap: 3px; }
+.job-events li { overflow-wrap: anywhere; }
+.job-events .ev-stderr, .job-events .ev-error { color: var(--danger); }

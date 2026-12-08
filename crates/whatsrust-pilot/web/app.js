@@ -244,6 +244,7 @@ function renderChat(data, scrollTop) {
         ]
       : h("p", { class: "muted" }, "Not summarized yet. Use Re-triage to summarize now."),
     recapBox(c.jid),
+    askBox(data),
   );
 
   main.replaceChildren(h("div", { class: "chat" }, header, h("div", { class: "chat-body" }, msgs, side)));
@@ -290,6 +291,189 @@ async function loadOlder(jid) {
     ...data.messages.map(messageEl),
   );
   box.scrollTop = box.scrollHeight - prevHeight;
+}
+
+// ---- agent jobs --------------------------------------------------------------------------
+
+const JOB_ICONS = { queued: "⏳", running: "▶", done: "✓", failed: "!", cancelled: "■" };
+
+function jobStatus(status) {
+  return h("span", { class: `badge job-${status}` }, `${JOB_ICONS[status] || ""} ${status}`);
+}
+
+function duration(j) {
+  if (!j.started_at) return "";
+  const secs = (j.finished_at || Math.floor(Date.now() / 1000)) - j.started_at;
+  return secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${secs % 60}s`;
+}
+
+function clipText(s, n) {
+  return s.length > n ? s.slice(0, n) + "…" : s;
+}
+
+// Typed text survives the live re-renders: it is kept in state until submitted.
+state.asks = {};
+
+function askInput(key, placeholder) {
+  return h("textarea", {
+    class: "ask-input",
+    rows: 3,
+    placeholder,
+    oninput: (e) => { state.asks[key] = e.target.value; },
+  }, state.asks[key] || "");
+}
+
+async function submitAsk(key, body, btn) {
+  const question = (state.asks[key] || "").trim();
+  if (!question) return;
+  btn.disabled = true;
+  try {
+    const r = await api("/api/job/ask", { ...body, question });
+    state.asks[key] = "";
+    location.hash = `#/job/${r.id}`;
+  } catch (e) {
+    alert("Could not start the job: " + e.message);
+    btn.disabled = false;
+  }
+}
+
+// Chat view: ask the chat's project agent; the answer becomes this chat's draft.
+function askBox(data) {
+  const c = data.chat;
+  const jobs = data.jobs || [];
+  if (!data.agent && !jobs.length) return null;
+  const key = "chat:" + c.jid;
+  return h(
+    "div",
+    { class: "recap-box keep-focus" },
+    h("h3", {}, "Ask the project agent"),
+    data.agent
+      ? [
+          h("p", { class: "muted small" }, `${data.agent} reads ${c.project_id} (read-only) and answers; the answer becomes this chat's draft.`),
+          askInput(key, "Question, e.g. does the app support exporting to PDF?"),
+          h("div", { class: "controls" }, h("button", { class: "btn", onclick: (e) => submitAsk(key, { jid: c.jid, project: c.project_id }, e.target) }, "Ask")),
+        ]
+      : h("p", { class: "muted small" }, "This chat's project has no agent."),
+    jobs.length
+      ? h("ul", { class: "job-mini" }, jobs.map((j) =>
+          h("li", {}, jobStatus(j.status), " ", h("a", { href: `#/job/${j.id}` }, `#${j.id} ${clipText(j.question, 50)}`))))
+      : null,
+  );
+}
+
+async function renderJobs() {
+  const main = document.getElementById("main");
+  try {
+    const d = await api("/api/jobs");
+    const key = "new";
+    if (!state.askProject && d.projects.length) state.askProject = d.projects[0].id;
+    const form = d.projects.length
+      ? h(
+          "div",
+          { class: "keep-focus" },
+          h("h3", {}, "New question"),
+          h(
+            "div",
+            { class: "controls" },
+            h(
+              "select",
+              { onchange: (e) => { state.askProject = e.target.value; }, "aria-label": "Project" },
+              d.projects.map((p) => h("option", { value: p.id, selected: p.id === state.askProject }, `${p.name} · ${p.agent}`)),
+            ),
+          ),
+          askInput(key, "What do you want to know about the project?"),
+          h("div", { class: "controls" }, h("button", { class: "btn", onclick: (e) => submitAsk(key, { project: state.askProject }, e.target) }, "Ask")),
+        )
+      : h("p", { class: "muted" }, "No project has an agent. Set agent = \"claude\" (or codex, agy) on a project in pilot.toml.");
+    const rows = d.jobs.map((j) =>
+      h(
+        "tr",
+        {},
+        h("td", {}, h("a", { href: `#/job/${j.id}` }, `#${j.id}`)),
+        h("td", {}, jobStatus(j.status)),
+        h("td", {}, j.project.name),
+        h("td", {}, j.agent),
+        h("td", {}, clipText(j.question, 80), j.chat_name ? h("div", { class: "muted small" }, "chat: " + j.chat_name) : null),
+        h("td", { class: "muted small" }, fmtTime(j.created_at)),
+        h("td", { class: "num" }, duration(j)),
+      ),
+    );
+    main.replaceChildren(
+      h(
+        "div",
+        { class: "page" },
+        h("h2", {}, "Jobs"),
+        h("p", { class: "muted" }, "Coding agents answering questions about your projects, read-only in a throwaway copy of the code."),
+        form,
+        h("h3", {}, "Recent"),
+        rows.length
+          ? h("table", { class: "grid" }, h("tr", {}, ["", "Status", "Project", "Agent", "Question", "Created", "Time"].map((t) => h("th", {}, t))), rows)
+          : h("p", { class: "muted" }, "No jobs yet."),
+      ),
+    );
+  } catch (e) {
+    main.replaceChildren(h("p", { class: "error pad" }, e.message));
+  }
+}
+
+async function renderJob(id) {
+  const main = document.getElementById("main");
+  try {
+    const { job: j, events } = await api(`/api/job?id=${id}`);
+    const active = j.status === "queued" || j.status === "running";
+    const key = "follow:" + j.id;
+    const cancel = active
+      ? h("button", { class: "btn", onclick: async (e) => { e.target.disabled = true; await api("/api/job/cancel", { id: j.id }); renderJob(id); } }, "Cancel")
+      : null;
+    const answer = j.reply
+      ? [
+          h("h3", {}, "Answer"),
+          h("p", { class: "summary answer" }, j.reply),
+          j.draft_id && j.chat_jid
+            ? h("p", { class: "small" }, "Saved as a draft for ", h("a", { href: `#/chat/${encodeURIComponent(j.chat_jid)}` }, j.chat_name || j.chat_jid), " (not sent).")
+            : null,
+          j.notes ? [h("h3", {}, "Notes for you"), h("p", { class: "summary muted" }, j.notes)] : null,
+        ]
+      : null;
+    const followUp = !active
+      ? h(
+          "div",
+          { class: "keep-focus" },
+          h("h3", {}, "Follow up"),
+          h("p", { class: "muted small" }, j.has_session ? "Continues the same agent conversation." : "Starts a new agent conversation with this question and answer as context."),
+          askInput(key, "Another question about the same topic"),
+          h("div", { class: "controls" }, h("button", { class: "btn", onclick: (e) => submitAsk(key, { parent: j.id }, e.target) }, "Ask")),
+        )
+      : null;
+    main.replaceChildren(
+      h(
+        "div",
+        { class: "page" },
+        h("div", { class: "digest-head" }, h("h2", {}, `Job #${j.id}`), jobStatus(j.status), cancel),
+        kv([
+          ["Project", j.project.name],
+          ["Agent", j.agent],
+          ["Asked by", j.requested_by.replace(/^whatsapp:/, "WhatsApp ")],
+          j.chat_jid ? ["Chat", j.chat_name || j.chat_jid] : null,
+          j.parent_id ? ["Follows", `#${j.parent_id}`] : null,
+          ["Created", fmtTime(j.created_at)],
+          ["Time", duration(j) || "—"],
+        ]),
+        h("h3", {}, "Question"),
+        h("p", { class: "summary" }, j.question),
+        answer,
+        j.error ? h("div", { class: "error-box" }, j.error) : null,
+        followUp,
+        h("h3", {}, "Progress"),
+        events.length
+          ? h("ol", { class: "job-events" }, events.map((e) =>
+              h("li", { class: `ev-${e.kind}` }, h("span", { class: "muted small" }, fmtTime(e.ts) + " "), h("span", { class: "badge" }, e.kind), " ", e.text)))
+          : h("p", { class: "muted" }, active ? "Waiting for the agent…" : "No events."),
+      ),
+    );
+  } catch (e) {
+    main.replaceChildren(h("p", { class: "error pad" }, e.message));
+  }
 }
 
 // ---- period recap: summarize only the last N days of a chat ---------------------------
@@ -665,6 +849,8 @@ function parseRoute() {
   if (hash === "settings") return { view: "settings" };
   if (hash === "usage") return { view: "usage" };
   if (hash === "digest") return { view: "digest" };
+  if (hash === "jobs") return { view: "jobs" };
+  if (hash.startsWith("job/")) return { view: "job", id: Number(hash.slice(4)) };
   return { view: "inbox" };
 }
 
@@ -672,7 +858,11 @@ function route() {
   state.route = parseRoute();
   document.body.dataset.view = state.route.view;
   for (const a of document.querySelectorAll("[data-nav]")) {
-    a.classList.toggle("active", a.dataset.nav === state.route.view || (a.dataset.nav === "inbox" && state.route.view === "chat"));
+    const v = state.route.view;
+    a.classList.toggle(
+      "active",
+      a.dataset.nav === v || (a.dataset.nav === "inbox" && v === "chat") || (a.dataset.nav === "jobs" && v === "job"),
+    );
   }
   const main = document.getElementById("main");
   if (state.route.view === "chat") {
@@ -681,6 +871,8 @@ function route() {
   } else if (state.route.view === "settings") renderSettings();
   else if (state.route.view === "usage") renderUsage();
   else if (state.route.view === "digest") renderDigest();
+  else if (state.route.view === "jobs") renderJobs();
+  else if (state.route.view === "job") renderJob(state.route.id);
   else main.replaceChildren(h("p", { class: "muted pad" }, "Pick a chat."));
   renderInbox();
 }
@@ -697,6 +889,11 @@ function onChanged() {
     }
     if (state.route.view === "usage") renderUsage();
     if (state.route.view === "digest") renderDigest();
+    if (state.route.view === "jobs" || state.route.view === "job") {
+      if (composerFocused()) state.refreshAfterBlur = true;
+      else if (state.route.view === "jobs") renderJobs();
+      else renderJob(state.route.id);
+    }
   }, 400);
 }
 
@@ -710,16 +907,17 @@ function connectEvents() {
 
 function composerFocused() {
   const el = document.activeElement;
-  return !!(el && el.closest && el.closest(".composer"));
+  return !!(el && el.closest && el.closest(".composer, .keep-focus"));
 }
 
 document.addEventListener("focusout", () => {
   // focusout fires before the next element gets focus; check once it has.
   setTimeout(() => {
-    if (state.refreshAfterBlur && !composerFocused() && state.route.view === "chat") {
-      state.refreshAfterBlur = false;
-      loadChat(state.route.jid, { keepScroll: true });
-    }
+    if (!state.refreshAfterBlur || composerFocused()) return;
+    state.refreshAfterBlur = false;
+    if (state.route.view === "chat") loadChat(state.route.jid, { keepScroll: true });
+    else if (state.route.view === "jobs") renderJobs();
+    else if (state.route.view === "job") renderJob(state.route.id);
   }, 0);
 });
 

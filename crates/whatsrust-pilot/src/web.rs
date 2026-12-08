@@ -28,6 +28,7 @@ use tracing::{debug, info, warn};
 use crate::config::{bare_jid, normalize_jid, Config, ConfigHandle};
 use crate::db::{now_secs, ChatRow, Db, DraftRow, Message, ProjectSource, Source, SummaryRow};
 use crate::http::DaemonClient;
+use crate::jobs::Ask;
 use crate::triage::{utc_day, Outcome, Triage};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -74,7 +75,12 @@ pub struct Response {
 
 impl Response {
     fn json(status: u16, v: &Value) -> Self {
-        Self { status, content_type: "application/json", body: v.to_string().into_bytes(), extra_headers: String::new() }
+        Self {
+            status,
+            content_type: "application/json",
+            body: v.to_string().into_bytes(),
+            extra_headers: String::new(),
+        }
     }
 
     fn ok(v: Value) -> Self {
@@ -111,12 +117,8 @@ impl Web {
             );
         }
         let port = bind.port();
-        let allowed_hosts = vec![
-            bind.to_string(),
-            format!("localhost:{port}"),
-            format!("127.0.0.1:{port}"),
-            format!("[::1]:{port}"),
-        ];
+        let allowed_hosts =
+            vec![bind.to_string(), format!("localhost:{port}"), format!("127.0.0.1:{port}"), format!("[::1]:{port}")];
         Ok(Self { cfg, bind, token, allowed_hosts })
     }
 
@@ -287,6 +289,57 @@ impl Web {
                 let project = req.query.get("project").map(String::as_str).filter(|p| !p.is_empty() && *p != "all");
                 Response::ok(digest_json(&self.db(&cfg)?, &cfg, project, days)?)
             }
+            ("GET", "/api/jobs") => {
+                let db = self.db(&cfg)?;
+                let jid = match req.query.get("jid").map(String::as_str) {
+                    Some(j) => Some(chat_param(&db, Some(j))?),
+                    None => None,
+                };
+                let jobs: Vec<Value> =
+                    db.jobs(jid.as_deref(), 100)?.iter().map(|j| job_json(&db, &cfg, j)).collect::<Result<_>>()?;
+                Response::ok(json!({ "jobs": jobs, "projects": agent_projects(&cfg) }))
+            }
+            ("GET", "/api/job") => {
+                let db = self.db(&cfg)?;
+                let id = req.query.get("id").and_then(|i| i.parse().ok()).context("missing job id")?;
+                let after = req.query.get("after").and_then(|a| a.parse().ok()).unwrap_or(0i64);
+                match db.job(id)? {
+                    Some(j) => {
+                        let events: Vec<Value> = db
+                            .job_events(id, after, 1000)?
+                            .into_iter()
+                            .map(|e| json!({ "id": e.id, "ts": e.ts, "kind": e.kind, "text": e.text }))
+                            .collect();
+                        Response::ok(json!({ "job": job_json(&db, &cfg, &j)?, "events": events }))
+                    }
+                    None => Response::error(404, format!("unknown job {id}")),
+                }
+            }
+            ("POST", "/api/job/ask") => {
+                let body = json_body(req)?;
+                let mut db = self.db(&cfg)?;
+                let jid = match body.get("jid").and_then(Value::as_str).filter(|j| !j.is_empty()) {
+                    Some(j) => Some(chat_param(&db, Some(j))?),
+                    None => None,
+                };
+                let project = body.get("project").and_then(Value::as_str).filter(|p| !p.is_empty());
+                let question = body.get("question").and_then(Value::as_str).unwrap_or("");
+                let parent = body.get("parent").and_then(Value::as_i64);
+                match crate::jobs::enqueue_ask(
+                    &mut db,
+                    &cfg,
+                    &Ask { project, question, chat_jid: jid.as_deref(), requested_by: "ui", notify_jid: None, parent },
+                ) {
+                    Ok(id) => Response::ok(json!({ "ok": true, "id": id })),
+                    Err(e) => Response::error(400, format!("{e:#}")),
+                }
+            }
+            ("POST", "/api/job/cancel") => {
+                let body = json_body(req)?;
+                let id = body.get("id").and_then(Value::as_i64).context("missing job id")?;
+                let ok = self.db(&cfg)?.request_cancel(id)?;
+                Response::ok(json!({ "ok": ok }))
+            }
             ("POST", "/api/draft/generate") => {
                 let body = json_body(req)?;
                 let db = self.db(&cfg)?;
@@ -364,7 +417,9 @@ fn json_body(req: &Request) -> Result<Value> {
 
 fn project_json(cfg: &Config, id: &str) -> Value {
     match cfg.project(id) {
-        Some(p) => json!({ "id": p.id, "name": p.name, "automation": p.automation, "configured": true }),
+        Some(p) => {
+            json!({ "id": p.id, "name": p.name, "automation": p.automation, "configured": true })
+        }
         None => json!({ "id": id, "name": id, "automation": null, "configured": false }),
     }
 }
@@ -408,6 +463,45 @@ pub fn inbox_json(db: &Db, cfg: &Config, days: u32) -> Result<Value> {
     Ok(json!({ "days": days, "groups": out }))
 }
 
+fn job_json(db: &Db, cfg: &Config, j: &crate::db::JobRow) -> Result<Value> {
+    let chat_name = match j.chat_jid.as_deref() {
+        Some(c) => db.chat(c)?.map(|c| crate::assist::display_name(&c)),
+        None => None,
+    };
+    Ok(json!({
+        "id": j.id,
+        "kind": j.kind,
+        "project": project_json(cfg, &j.project_id),
+        "agent": j.agent_id,
+        "chat_jid": j.chat_jid,
+        "chat_name": chat_name,
+        "requested_by": j.requested_by,
+        "question": j.question,
+        "parent_id": j.parent_id,
+        "thread_id": j.thread_id,
+        "has_session": j.session_id.is_some(),
+        "status": j.status,
+        "reply": j.reply,
+        "notes": j.notes,
+        "error": j.error,
+        "draft_id": j.draft_id,
+        "created_at": j.created_at,
+        "started_at": j.started_at,
+        "finished_at": j.finished_at,
+    }))
+}
+
+/// Projects that can run `/ask` jobs (they have an agent).
+fn agent_projects(cfg: &Config) -> Value {
+    Value::Array(
+        cfg.projects
+            .iter()
+            .filter(|p| p.agent.is_some())
+            .map(|p| json!({ "id": p.id, "name": p.name, "agent": p.agent }))
+            .collect(),
+    )
+}
+
 /// Chats active in the last `days` with their full summaries and open items, chats that need
 /// the owner first. `project`: `None` for all, `Some("unassigned")`, or a project id.
 pub fn digest_json(db: &Db, cfg: &Config, project: Option<&str>, days: u32) -> Result<Value> {
@@ -432,7 +526,9 @@ pub fn digest_json(db: &Db, cfg: &Config, project: Option<&str>, days: u32) -> R
 /// One chat: metadata, latest summary and a page of messages. Opening the newest page marks
 /// the chat as seen.
 pub fn chat_json(db: &mut Db, cfg: &Config, jid: &str, before: Option<i64>, limit: usize) -> Result<Option<Value>> {
-    let Some(c) = db.chat(jid)? else { return Ok(None) };
+    let Some(c) = db.chat(jid)? else {
+        return Ok(None);
+    };
     let summary = db.latest_summary(jid)?;
     let names = db.sender_names(jid)?;
     let messages: Vec<Value> = db
@@ -486,6 +582,8 @@ pub fn chat_json(db: &mut Db, cfg: &Config, jid: &str, before: Option<i64>, limi
         "messages": messages,
         "draft": db.pending_draft(jid)?.as_ref().map(draft_json),
         "projects": cfg.projects.iter().map(|p| json!({ "id": p.id, "name": p.name })).collect::<Vec<_>>(),
+        "agent": c.project_id.as_deref().and_then(|id| cfg.project(id)).and_then(|p| p.agent.clone()),
+        "jobs": db.jobs(Some(jid), 5)?.iter().map(|j| job_json(db, cfg, j)).collect::<Result<Vec<_>>>()?,
     })))
 }
 
@@ -546,7 +644,11 @@ pub fn send_draft(db: &mut Db, cfg: &Config, body: &Value) -> Result<Response> {
         db.mark_draft_sent(id, text, &message_id)?;
     }
     db.mark_seen(&jid, now_secs())?;
-    db.audit("send", Some(&jid), &json!({ "draft_id": draft_id, "message_id": message_id, "chars": text.chars().count() }))?;
+    db.audit(
+        "send",
+        Some(&jid),
+        &json!({ "draft_id": draft_id, "message_id": message_id, "chars": text.chars().count() }),
+    )?;
     info!(chat = %jid, draft = ?draft_id, "message sent from the UI");
     Ok(Response::ok(json!({ "ok": true, "message_id": message_id })))
 }
@@ -764,7 +866,8 @@ workdir = "."
 
     #[test]
     fn parses_request_heads() {
-        let r = req("GET", "/api/chat?jid=5511%40s.whatsapp.net&q=a+b", &[("Host", "127.0.0.1:7280"), ("X-Pilot", "1")]);
+        let r =
+            req("GET", "/api/chat?jid=5511%40s.whatsapp.net&q=a+b", &[("Host", "127.0.0.1:7280"), ("X-Pilot", "1")]);
         assert_eq!(r.path, "/api/chat");
         assert_eq!(r.query["jid"], "5511@s.whatsapp.net");
         assert_eq!(r.query["q"], "a b");

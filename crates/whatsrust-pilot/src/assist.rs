@@ -54,7 +54,10 @@ pub fn draft_reply(
         user.push_str(&format!("\nSummary so far (trusted):\n{}\nOpen items: {}\n", s.text, s.open_items));
     }
     if let Some(b) = brief.filter(|b| !b.trim().is_empty()) {
-        user.push_str(&format!("\nProject brief (written by the owner, trusted):\n<<<BRIEF\n{}\nBRIEF>>>\n", sanitize(&b)));
+        user.push_str(&format!(
+            "\nProject brief (written by the owner, trusted):\n<<<BRIEF\n{}\nBRIEF>>>\n",
+            sanitize(&b)
+        ));
     }
     user.push_str("\nLatest messages (oldest first):\n");
     user.push_str(&transcript(&msgs, &names));
@@ -77,13 +80,16 @@ pub fn draft_reply(
 }
 
 /// Messages as an untrusted transcript block, oldest first.
-fn transcript(msgs: &[Message], names: &HashMap<String, String>) -> String {
+pub(crate) fn transcript(msgs: &[Message], names: &HashMap<String, String>) -> String {
     let mut out = String::from("<<<TRANSCRIPT\n");
     for m in msgs {
         let who = if m.from_me {
             "Me".to_string()
         } else {
-            m.sender_name.clone().or_else(|| names.get(&m.sender_jid).cloned()).unwrap_or_else(|| short_jid(&m.sender_jid))
+            m.sender_name
+                .clone()
+                .or_else(|| names.get(&m.sender_jid).cloned())
+                .unwrap_or_else(|| short_jid(&m.sender_jid))
         };
         let text = m.text.as_deref().unwrap_or(&m.kind);
         out.push_str(&format!("[{}] {}: {}\n", format_ts(m.timestamp), sanitize(&who), sanitize(text)));
@@ -160,7 +166,7 @@ pub fn recap(db: &mut Db, cfg: &Config, llm: &dyn Llm, chat_jid: &str, since_ts:
     Ok(Recap { text, open_items, messages: msgs.len(), total })
 }
 
-fn sanitize(s: &str) -> String {
+pub(crate) fn sanitize(s: &str) -> String {
     s.replace("<<<", "‹‹‹").replace(">>>", "›››")
 }
 
@@ -260,11 +266,8 @@ pub fn resolve_chat(db: &Db, query: &str) -> Result<ChatMatch> {
     }
     let mut found = db.find_chats(q, 10)?;
     if found.len() > 1 {
-        let exact: Vec<ChatRow> = found
-            .iter()
-            .filter(|c| c.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(q)))
-            .cloned()
-            .collect();
+        let exact: Vec<ChatRow> =
+            found.iter().filter(|c| c.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(q))).cloned().collect();
         if exact.len() == 1 {
             found = exact;
         }
@@ -290,12 +293,20 @@ mod tests {
     impl Llm for Fake {
         fn complete_json(&self, _s: &str, user: &str) -> Result<LlmReply> {
             self.0.lock().unwrap().push(user.into());
-            Ok(LlmReply { value: json!({"reply": "Amanhã te respondo!"}), prompt_tokens: 10, completion_tokens: 5, model: "f".into() })
+            Ok(LlmReply {
+                value: json!({"reply": "Amanhã te respondo!"}),
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                model: "f".into(),
+            })
         }
     }
 
     fn cfg() -> Config {
-        Config::parse("[pilot]\nowner_jids=[\"9@s.whatsapp.net\"]\n[[projects]]\nid=\"shop\"\nname=\"Shop\"\nworkdir=\".\"").unwrap()
+        Config::parse(
+            "[pilot]\nowner_jids=[\"9@s.whatsapp.net\"]\n[[projects]]\nid=\"shop\"\nname=\"Shop\"\nworkdir=\".\"",
+        )
+        .unwrap()
     }
 
     fn msg(db: &mut Db, id: &str, chat: &str, from_me: bool, ts: i64) {
@@ -407,8 +418,13 @@ mod tests {
         db.set_chat_name("5511@s.whatsapp.net", "Ana").unwrap();
         db.set_chat_name("5522@s.whatsapp.net", "Ana Paula").unwrap();
         db.set_chat_name("120@g.us", "Team 100%").unwrap();
-        assert!(matches!(resolve_chat(&db, "+5511").unwrap(), ChatMatch::One(c) if c.chat_jid == "5511@s.whatsapp.net"));
-        assert!(matches!(resolve_chat(&db, "ana").unwrap(), ChatMatch::One(c) if c.chat_jid == "5511@s.whatsapp.net"), "exact name wins");
+        assert!(
+            matches!(resolve_chat(&db, "+5511").unwrap(), ChatMatch::One(c) if c.chat_jid == "5511@s.whatsapp.net")
+        );
+        assert!(
+            matches!(resolve_chat(&db, "ana").unwrap(), ChatMatch::One(c) if c.chat_jid == "5511@s.whatsapp.net"),
+            "exact name wins"
+        );
         assert!(matches!(resolve_chat(&db, "an").unwrap(), ChatMatch::Many(v) if v.len() == 2));
         assert!(matches!(resolve_chat(&db, "100%").unwrap(), ChatMatch::One(c) if c.chat_jid == "120@g.us"));
         assert!(matches!(resolve_chat(&db, "zzz").unwrap(), ChatMatch::None));
