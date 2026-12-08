@@ -999,10 +999,24 @@ impl Client {
                 .as_ref()
                 .ok_or(crate::client::ClientError::NotLoggedIn)?;
 
-            // Single device resolution for ensure_e2e_sessions, locking, and encryption
-            let all_dm_devices = self
-                .get_user_devices(&[to.clone(), own_jid.clone()])
-                .await?;
+            // Single device resolution for ensure_e2e_sessions, locking, and encryption.
+            //
+            // A message to our own chat ("Message yourself") must not ask for our
+            // own devices twice: `to` and `own_jid` are the same user (or its LID
+            // alias), so the registry would return every own device twice (or once
+            // per address form), the stanza would carry duplicate `<to>` entries for
+            // one physical device, and the server rejects it with 400 bad-request.
+            let is_self_chat = to.matches_user_or_lid(own_jid, device_snapshot.lid.as_ref());
+            let device_query = if is_self_chat {
+                vec![to.clone()]
+            } else {
+                vec![to.clone(), own_jid.clone()]
+            };
+            let mut all_dm_devices = self.get_user_devices(&device_query).await?;
+            {
+                let mut seen = std::collections::HashSet::with_capacity(all_dm_devices.len());
+                all_dm_devices.retain(|d| seen.insert(d.to_string()));
+            }
             self.ensure_e2e_sessions(&all_dm_devices).await?;
 
             let mut extra_stanza_nodes = extra_stanza_nodes;
