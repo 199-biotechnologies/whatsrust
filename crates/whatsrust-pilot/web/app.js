@@ -771,70 +771,199 @@ function kv(rows) {
   );
 }
 
+// ---- settings: edits are saved to pilot.toml (comments kept) and apply at once ------------
+
+// One labelled form field. `name` is the key sent to the server; "pr.enabled" nests.
+function field(label, input, hint) {
+  return h("label", { class: "field" }, h("span", { class: "field-label" }, label), input, hint ? h("span", { class: "muted small" }, hint) : null);
+}
+
+function textInput(name, value, attrs = {}) {
+  return h("input", { type: "text", name, value: value ?? "", ...attrs });
+}
+
+function numberInput(name, value, attrs = {}) {
+  return h("input", { type: "number", name, value: value ?? "", ...attrs });
+}
+
+function checkbox(name, checked, label) {
+  return h("label", { class: "check" }, h("input", { type: "checkbox", name, checked: !!checked }), " ", label);
+}
+
+function selectInput(name, options, value) {
+  return h("select", { name }, options.map(([v, label]) => h("option", { value: v, selected: v === (value ?? "") }, label)));
+}
+
+// Collect a form's named inputs: checkboxes become booleans, except groups named "x[]"
+// which become the list of checked values; "a.b" names nest.
+function formValues(form) {
+  const out = {};
+  for (const el of form.querySelectorAll("[name]")) {
+    let name = el.name;
+    let v;
+    if (name.endsWith("[]")) {
+      name = name.slice(0, -2);
+      out[name] = out[name] || [];
+      if (el.checked) out[name].push(el.value);
+      continue;
+    }
+    if (el.type === "checkbox") v = el.checked;
+    else if (el.type === "number") v = el.value === "" ? null : Number(el.value);
+    else v = el.value;
+    const parts = name.split(".");
+    let o = out;
+    for (const p of parts.slice(0, -1)) o = o[p] = o[p] || {};
+    o[parts[parts.length - 1]] = v;
+  }
+  return out;
+}
+
+async function saveSettings(path, body, btn) {
+  const status = btn.parentElement.querySelector(".save-status");
+  btn.disabled = true;
+  if (status) { status.className = "save-status muted small"; status.textContent = "Saving…"; }
+  try {
+    await api(path, body);
+    if (status) status.textContent = "Saved ✓";
+    setTimeout(renderSettings, 600);
+    loadInbox();
+  } catch (e) {
+    if (status) { status.className = "save-status error small"; status.textContent = e.message; }
+    btn.disabled = false;
+  }
+}
+
+function formActions(onSave, onDelete) {
+  return h(
+    "div",
+    { class: "controls" },
+    h("button", { class: "btn primary", type: "button", onclick: (e) => onSave(e.target) }, "Save"),
+    onDelete ? h("button", { class: "btn", type: "button", onclick: (e) => onDelete(e.target) }, "Delete") : null,
+    h("span", { class: "save-status muted small" }),
+  );
+}
+
+function entryForm(entry, original, keyLabel, fields) {
+  const form = h("form", { class: "settings-form", onsubmit: (e) => e.preventDefault() }, fields);
+  const save = (btn) => saveSettings("/api/settings/entry", { entry, original, values: formValues(form) }, btn);
+  const del = original
+    ? (btn) => { if (confirm(`Delete ${entry} ${original} from pilot.toml?`)) saveSettings("/api/settings/delete", { entry, key: original }, btn); }
+    : null;
+  form.append(formActions(save, del));
+  return form;
+}
+
+function projectForm(p, s) {
+  const agents = [["", "none"], ...s.agents.map((a) => [a.id, `${a.id} (${a.kind})`])];
+  const levels = [["0", "0 · store only"], ["1", "1 · summaries and tags"], ["2", "2 · + reply drafts"], ["3", "3 · + agent answers"]];
+  return entryForm("project", p ? p.id : null, "id", [
+    p ? null : field("Id", textInput("id", "", { placeholder: "short id, e.g. shop", required: true }), "Used by /ask <id>; cannot change later."),
+    field("Name", textInput("name", p?.name)),
+    field("Description", textInput("description", p?.description), "Helps the classifier and the agents."),
+    field("Folder", textInput("workdir", p?.workdir, { placeholder: "C:/path/to/project" }), "A git checkout if it has an agent."),
+    field("Brief file", textInput("brief", p?.brief, { placeholder: "PROJECT.md" }), "Optional context file inside the folder."),
+    field("Automation", selectInput("automation", levels, String(p?.automation ?? 1))),
+    field("Chats", textInput("chats", (p?.chats || []).join(", ")), "JIDs that always belong here, comma separated."),
+    field("WhatsApp labels", textInput("labels", (p?.labels || []).join(", "))),
+    field("Keywords", textInput("keywords", (p?.keywords || []).join(", ")), "Hints for the classifier."),
+    field("Agent", selectInput("agent", agents, p?.agent || "")),
+    h(
+      "fieldset",
+      { class: "sub" },
+      h("legend", {}, "Fix jobs (pull requests)"),
+      checkbox("pr.enabled", p?.pr, "Allow /fix: the agent works on a new branch and opens a PR"),
+      field("Base branch", textInput("pr.base", p?.pr_base || "main")),
+      field("Test command", textInput("pr.test_command", p?.test_command, { placeholder: "cargo test" }), "Run before the PR; failing tests make it a draft."),
+    ),
+  ]);
+}
+
+function senderForm(x, s) {
+  return entryForm("sender", x ? x.jid : null, "jid", [
+    x ? h("div", { class: "muted small" }, x.jid) : field("Number or JID", textInput("jid", "", { placeholder: "5511999999999" })),
+    field("Name", textInput("name", x?.name)),
+    h("div", { class: "checks" }, s.commands.map((c) =>
+      h("label", { class: "check" }, h("input", { type: "checkbox", name: "allow[]", value: c, checked: !!x?.allow.includes(c) }), " /" + c))),
+  ]);
+}
+
+function agentForm(a, s) {
+  return entryForm("agent", a ? a.id : null, "id", [
+    a ? null : field("Id", textInput("id", "", { placeholder: "claude" })),
+    field("Kind", selectInput("kind", s.agent_kinds.map((k) => [k, k]), a?.kind || "claude")),
+    field("Model", textInput("model", a?.model, { placeholder: "CLI default" })),
+    field("Timeout (s)", numberInput("timeout_secs", a?.timeout_secs ?? 1800, { min: 30 })),
+    field("API key variable", textInput("api_key_env", a?.api_key_env, { placeholder: "empty: use the CLI's own login" })),
+    a?.command ? h("div", { class: "muted small" }, "Command: ", h("code", {}, a.command), " (edit in the file)") : null,
+  ]);
+}
+
+function sectionForm(section, fields) {
+  const form = h("form", { class: "settings-form", onsubmit: (e) => e.preventDefault() }, fields);
+  form.append(formActions((btn) => saveSettings("/api/settings/section", { section, values: formValues(form) }, btn)));
+  return form;
+}
+
+function card(title, subtitle, body, open) {
+  return h("details", { class: "settings-card", open: !!open }, h("summary", {}, h("strong", {}, title), subtitle ? h("span", { class: "muted small" }, " " + subtitle) : null), body);
+}
+
 async function renderSettings() {
   const main = document.getElementById("main");
   try {
     const s = await api("/api/settings");
+    const ro = !s.editable;
     main.replaceChildren(
       h(
         "div",
-        { class: "page" },
+        { class: "page keep-focus" },
         h("h2", {}, "Settings"),
-        h("p", { class: "muted" }, "Read-only view of ", h("code", {}, s.config_path || "pilot.toml"),
-          ". Edit the file; changes apply within seconds."),
+        h("p", { class: "muted" }, ro
+          ? "Read-only: this pilot was not started from a config file."
+          : ["Changes are saved to ", h("code", {}, s.config_path || "pilot.toml"), " (your comments are kept), checked first, and apply at once."]),
         s.config_error
           ? h("div", { class: "error-box" }, h("strong", {}, "The file on disk is invalid; the previous config is still in use:"), h("pre", {}, s.config_error))
           : null,
         h("h3", {}, "Projects"),
-        s.projects.length
-          ? h(
-              "table",
-              { class: "grid" },
-              h("tr", {}, ["Project", "Automation", "Chats", "Labels", "Keywords", "Agent"].map((t) => h("th", {}, t))),
-              s.projects.map((p) =>
-                h(
-                  "tr",
-                  {},
-                  h("td", {}, h("strong", {}, p.name), h("div", { class: "muted small" }, p.id), p.description ? h("div", { class: "small" }, p.description) : null),
-                  h("td", {}, String(p.automation)),
-                  h("td", { class: "small" }, p.chats.join(", ") || "—"),
-                  h("td", { class: "small" }, p.labels.join(", ") || "—"),
-                  h("td", { class: "small" }, p.keywords.join(", ") || "—"),
-                  h("td", { class: "small" }, p.agent || "—", p.pr ? " · PRs" : ""),
-                ),
-              ),
-            )
-          : h("p", { class: "muted" }, "No projects configured: every chat stays Unassigned."),
-        h("h3", {}, "Triage"),
-        kv([
-          ["Enabled", s.triage.enabled],
-          ["Debounce", `${s.triage.debounce_secs}s`],
-          ["Confidence threshold", s.triage.confidence_threshold],
-          ["Max age", `${s.triage.max_age_hours}h`],
-          ["Context messages", s.triage.context_messages],
-          ["Full re-summary every", `${s.triage.full_resummary_every} messages`],
-          ["Groups", s.triage.include_groups],
-          ["Classify unassigned", s.triage.classify_unassigned],
-        ]),
-        h("h3", {}, "LLM"),
-        kv([
-          ["Endpoint", s.llm.base_url],
-          ["Model", s.llm.model],
-          ["API key", `${s.llm.api_key_env}: ${s.llm.key_found ? "found" : "NOT FOUND"}`],
-          ["Reasoning effort", s.llm.reasoning_effort],
-          ["Daily token cap", s.llm.max_daily_tokens.toLocaleString()],
-          ["Daily USD cap", s.llm.priced ? `$${s.llm.max_daily_usd}` : "off (no prices configured)"],
-          ["Timeout", `${s.llm.timeout_secs}s`],
-        ]),
-        h("h3", {}, "Senders allowed to send commands"),
-        s.senders.length
-          ? h("ul", {}, s.senders.map((x) => h("li", {}, `${x.name || x.jid} (${x.jid}): ${x.allow.join(", ")}`)))
-          : h("p", { class: "muted" }, "None."),
+        s.projects.map((p) => card(p.name, `${p.id} · automation ${p.automation}${p.agent ? " · " + p.agent : ""}${p.pr ? " · PRs" : ""}`, projectForm(p, s))),
+        ro ? null : card("+ Add project", "", projectForm(null, s), !s.projects.length),
+        h("h3", {}, "Who may send commands"),
+        h("p", { class: "muted small" }, "You (the owner) can always run every command. Everyone else is context only unless listed here."),
+        s.senders.map((x) => card(x.name || x.jid, x.allow.map((c) => "/" + c).join(" "), senderForm(x, s))),
+        ro ? null : card("+ Add contact", "", senderForm(null, s)),
         h("h3", {}, "Agents"),
-        s.agents.length
-          ? h("ul", {}, s.agents.map((a) => h("li", {}, `${a.id}: ${a.kind}${a.model ? " · " + a.model : ""}`)))
-          : h("p", { class: "muted" }, "None."),
+        h("p", { class: "muted small" }, "The vendors' own CLIs, logged in by you. The pilot never reads their logins."),
+        s.agents.map((a) => card(a.id, `${a.kind}${a.model ? " · " + a.model : ""}`, agentForm(a, s))),
+        ro ? null : card("+ Add agent", "", agentForm(null, s)),
+        h("h3", {}, "LLM (summaries, tags, drafts)"),
+        card(s.llm.model, `key ${s.llm.api_key_env}: ${s.llm.key_found ? "found" : "NOT FOUND"}`, sectionForm("llm", [
+          field("Model", textInput("model", s.llm.model)),
+          field("Endpoint", textInput("base_url", s.llm.base_url), "OpenAI-compatible base URL."),
+          field("API key variable", textInput("api_key_env", s.llm.api_key_env), "Read from the environment or .env; the key itself never goes in pilot.toml."),
+          field("Reasoning effort", selectInput("reasoning_effort", [["", "default"], ["low", "low"], ["medium", "medium"], ["high", "high"]], s.llm.reasoning_effort || "")),
+          field("Daily token cap", numberInput("max_daily_tokens", s.llm.max_daily_tokens, { min: 0 })),
+          field("Daily USD cap", numberInput("max_daily_usd", s.llm.max_daily_usd, { min: 0, step: "0.1" }), s.llm.priced ? null : "Only applies when prices are set in the file."),
+          field("Timeout (s)", numberInput("timeout_secs", s.llm.timeout_secs, { min: 5 })),
+        ])),
+        h("h3", {}, "Triage"),
+        card(s.triage.enabled ? "On" : "Off", `debounce ${s.triage.debounce_secs}s`, sectionForm("triage", [
+          checkbox("enabled", s.triage.enabled, "Summarize and tag chats automatically"),
+          checkbox("include_groups", s.triage.include_groups, "Include groups"),
+          checkbox("classify_unassigned", s.triage.classify_unassigned, "Ask the LLM which project an untagged chat belongs to"),
+          field("Debounce (s)", numberInput("debounce_secs", s.triage.debounce_secs, { min: 0 }), "Wait for a pause in the conversation."),
+          field("Confidence threshold", numberInput("confidence_threshold", s.triage.confidence_threshold, { min: 0, max: 1, step: "0.05" }), "Below it, a project is only a suggestion."),
+          field("Max age (h)", numberInput("max_age_hours", s.triage.max_age_hours, { min: 1 })),
+          field("Context messages", numberInput("context_messages", s.triage.context_messages, { min: 1 })),
+        ])),
+        h("h3", {}, "Agent jobs"),
+        card(`${s.jobs.max_concurrent} at a time`, `ask ${s.jobs.ask_timeout_secs}s · fix ${s.jobs.fix_timeout_secs}s`, sectionForm("jobs", [
+          field("Jobs at the same time", numberInput("max_concurrent", s.jobs.max_concurrent, { min: 1, max: 8 })),
+          field("/ask time limit (s)", numberInput("ask_timeout_secs", s.jobs.ask_timeout_secs, { min: 30 })),
+          field("/fix time limit (s)", numberInput("fix_timeout_secs", s.jobs.fix_timeout_secs, { min: 60 })),
+          h("div", { class: "muted small" }, "Worktrees: ", h("code", {}, s.jobs.worktree_dir)),
+        ])),
         h("h3", {}, "Service"),
+        h("p", { class: "muted small" }, "These need a restart, so they are only edited in the file."),
         kv([
           ["Daemon", s.pilot.whatsrust_url],
           ["UI bind", s.pilot.bind],
@@ -845,6 +974,7 @@ async function renderSettings() {
         ]),
       ),
     );
+    if (ro) for (const el of main.querySelectorAll("input, select, .settings-form button")) el.disabled = true;
   } catch (e) {
     main.replaceChildren(h("p", { class: "error pad" }, e.message));
   }

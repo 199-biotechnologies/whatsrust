@@ -14,6 +14,7 @@ mod http;
 mod ingest;
 mod jobs;
 mod llm;
+mod settings;
 mod triage;
 mod web;
 

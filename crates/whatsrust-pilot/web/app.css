@@ -226,3 +226,20 @@ select, .btn {
 .job-events .ev-stderr, .job-events .ev-error { color: var(--danger); }
 
 .pr-link { font-weight: 600; }
+
+/* settings forms */
+.settings-card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; margin: 0 0 8px; }
+.settings-card > summary { cursor: pointer; padding: 10px 14px; list-style-position: inside; }
+.settings-card[open] > summary { border-bottom: 1px solid var(--line); }
+.settings-form { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; max-width: 640px; }
+.field { display: flex; flex-direction: column; gap: 3px; }
+.field-label { font-size: 12px; font-weight: 600; color: var(--muted); }
+.settings-form input[type=text], .settings-form input[type=number] {
+  font: inherit; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg, var(--panel)); color: var(--text);
+}
+.settings-form input:focus, .settings-form select:focus { outline: none; border-color: var(--accent); }
+.check { display: inline-flex; align-items: center; gap: 4px; }
+.checks { display: flex; flex-wrap: wrap; gap: 6px 16px; }
+fieldset.sub { border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px 12px; display: flex; flex-direction: column; gap: 10px; }
+fieldset.sub legend { font-size: 12px; color: var(--muted); padding: 0 4px; }
+.save-status.error { color: var(--danger); }
