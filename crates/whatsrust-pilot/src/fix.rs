@@ -74,7 +74,19 @@ pub fn run(cfg: &Config, db: &mut Db, job: &JobRow) -> Result<(&'static str, Job
     db.set_job_branch(job.id, &branch)?;
     db.add_job_event(job.id, "info", &format!("branch {branch} from {base_ref} at {base_commit}"))?;
 
-    let ctx = Ctx { cfg, job, project, base, base_ref: &base_ref, base_commit: &base_commit, branch: &branch };
+    // The PR goes to the repository the branch is pushed to. Without --repo, gh picks the
+    // parent repository of a fork.
+    let repo = github_repo(&git(workdir, &["remote", "get-url", "origin"]).unwrap_or_default());
+    let ctx = Ctx {
+        cfg,
+        job,
+        project,
+        base,
+        base_ref: &base_ref,
+        base_commit: &base_commit,
+        branch: &branch,
+        repo: repo.as_deref(),
+    };
     let result = ctx.work(db, agent, &worktree, started, limit);
     remove_worktree(workdir, &worktree);
     // Pushed or not, the local branch is not needed: the remote keeps a pushed one.
@@ -93,6 +105,8 @@ struct Ctx<'a> {
     base_ref: &'a str,
     base_commit: &'a str,
     branch: &'a str,
+    /// `host/owner/name` of `origin`, when it is on GitHub.
+    repo: Option<&'a str>,
 }
 
 impl Ctx<'_> {
@@ -176,7 +190,12 @@ impl Ctx<'_> {
         let body = pr_body(self, &answer, test_command, test_status, test_tail.as_deref(), &stat);
         let body_file = self.cfg.jobs.worktree_dir().join(format!("fix-{}-pr.md", job.id));
         std::fs::write(&body_file, body).context("writing the PR description")?;
-        let pr = create_pr(worktree, self.base, self.branch, &answer.title, &body_file, test_status == "failed");
+        let pr = match self.repo {
+            Some(repo) => {
+                create_pr(worktree, repo, self.base, self.branch, &answer.title, &body_file, test_status == "failed")
+            }
+            None => Err(anyhow::anyhow!("origin is not a GitHub repository")),
+        };
         let _ = std::fs::remove_file(&body_file);
         let outcome = JobOutcome {
             reply: Some(answer.summary),
@@ -378,6 +397,7 @@ fn run_tests(
         (path.clone(), test_invocation("sh".into(), vec![path.display().to_string()], text))
     };
     std::fs::write(&script, inv.1).context("writing the test script")?;
+    let started = Instant::now();
     let run = supervise(db, job, "generic", &inv.0, worktree, timeout);
     let _ = std::fs::remove_file(&script);
     let run = run?;
@@ -393,7 +413,11 @@ fn run_tests(
         None if run.success => "passed",
         None => "failed",
     };
-    db.add_job_event(job.id, if status == "failed" { "error" } else { "info" }, &format!("tests {status}"))?;
+    db.add_job_event(
+        job.id,
+        if status == "failed" { "error" } else { "info" },
+        &format!("tests {status} in {}s", started.elapsed().as_secs()),
+    )?;
     if status == "failed" && !tail.trim().is_empty() {
         db.add_job_event(job.id, "text", &clip(&tail, 3000))?;
     }
@@ -428,19 +452,39 @@ fn add_branch_worktree(workdir: &Path, path: &Path, branch: &str, start: &str) -
 }
 
 /// `gh pr create`; returns the PR URL.
-fn create_pr(worktree: &Path, base: &str, branch: &str, title: &str, body: &Path, draft: bool) -> Result<String> {
-    let mut cmd = Command::new("gh");
-    cmd.current_dir(worktree).args(["pr", "create", "--base", base, "--head", branch, "--title", title]);
-    cmd.arg("--body-file").arg(body);
-    if draft {
-        cmd.arg("--draft");
-    }
-    cmd.stdin(Stdio::null());
-    crate::jobs::no_window(&mut cmd);
-    let out = cmd.output().context("could not run gh; is the GitHub CLI installed and logged in?")?;
-    if !out.status.success() {
-        bail!("gh pr create: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
+/// GitHub can take a few seconds to see a branch that was just pushed; until then `gh pr
+/// create` fails with errors like "Head sha can't be blank". Those are retried.
+fn create_pr(
+    worktree: &Path,
+    repo: &str,
+    base: &str,
+    branch: &str,
+    title: &str,
+    body: &Path,
+    draft: bool,
+) -> Result<String> {
+    let mut attempt = 0;
+    let out = loop {
+        let mut cmd = Command::new("gh");
+        cmd.current_dir(worktree)
+            .args(["pr", "create", "--repo", repo, "--base", base, "--head", branch, "--title", title]);
+        cmd.arg("--body-file").arg(body);
+        if draft {
+            cmd.arg("--draft");
+        }
+        cmd.stdin(Stdio::null());
+        crate::jobs::no_window(&mut cmd);
+        let out = cmd.output().context("could not run gh; is the GitHub CLI installed and logged in?")?;
+        if out.status.success() {
+            break out;
+        }
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        attempt += 1;
+        if attempt >= 5 || !branch_not_seen_yet(&err) {
+            bail!("gh pr create: {err}");
+        }
+        std::thread::sleep(Duration::from_secs(3 * attempt));
+    };
     let stdout = String::from_utf8_lossy(&out.stdout);
     stdout
         .lines()
@@ -449,6 +493,28 @@ fn create_pr(worktree: &Path, base: &str, branch: &str, title: &str, body: &Path
         .find(|l| l.starts_with("https://"))
         .map(String::from)
         .context("gh printed no pull request URL")
+}
+
+/// `github.com/owner/name` from a GitHub remote URL (https, ssh or scp-like); `None` for
+/// anything else, such as a local path.
+pub fn github_repo(url: &str) -> Option<String> {
+    let url = url.trim();
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .or_else(|| url.strip_prefix("ssh://"))
+        .map(|r| r.rsplit_once('@').map_or(r, |(_, h)| h).replacen(':', "/", 0))
+        .or_else(|| url.strip_prefix("git@").map(|r| r.replacen(':', "/", 1)))?;
+    let mut parts = rest.trim_end_matches('/').splitn(3, '/');
+    let (host, owner, name) = (parts.next()?, parts.next()?, parts.next()?);
+    let host = host.split(':').next()?;
+    let name = name.trim_end_matches(".git");
+    let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    (host.contains("github") && ok(owner) && ok(name)).then(|| format!("{host}/{owner}/{name}"))
+}
+
+fn branch_not_seen_yet(gh_error: &str) -> bool {
+    ["Head sha can't be blank", "Head ref must be a branch", "No commits between"].iter().any(|m| gh_error.contains(m))
 }
 
 #[cfg(test)]
@@ -476,6 +542,27 @@ mod tests {
         assert_eq!((b.title.as_str(), b.summary.as_str()), ("Make the button blue", "I changed src/a.rs."));
         let c = parse_fix_answer("{\"notes\": \"n\"}", "t");
         assert_eq!((c.summary.as_str(), c.notes.as_deref()), ("(the agent gave no summary)", Some("n")));
+    }
+
+    #[test]
+    fn pull_requests_target_the_origin_repository() {
+        let gh = |u: &str| github_repo(u);
+        assert_eq!(gh("https://github.com/vensauro/whatsrust.git").as_deref(), Some("github.com/vensauro/whatsrust"));
+        assert_eq!(gh("https://user@github.com/a/b/").as_deref(), Some("github.com/a/b"));
+        assert_eq!(gh("git@github.com:a/b.git").as_deref(), Some("github.com/a/b"));
+        assert_eq!(gh("ssh://git@github.com:22/a/b.git").as_deref(), Some("github.com/a/b"));
+        assert_eq!(gh("https://github.example.com/team/app").as_deref(), Some("github.example.com/team/app"));
+        assert_eq!(gh("C:/repos/remote.git"), None);
+        assert_eq!(gh("https://gitlab.com/a/b.git"), None);
+        assert_eq!(gh("https://github.com/a/b/c"), None, "not a repository URL");
+    }
+
+    #[test]
+    fn pr_creation_retries_only_while_github_catches_up() {
+        let race = "pull request create failed: GraphQL: Head sha can't be blank, Base sha can't be blank, \
+                    No commits between main and pilot/6-x, Head ref must be a branch (createPullRequest)";
+        assert!(branch_not_seen_yet(race));
+        assert!(!branch_not_seen_yet("HTTP 401: Bad credentials"));
     }
 
     #[test]
