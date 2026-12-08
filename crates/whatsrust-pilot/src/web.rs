@@ -363,6 +363,20 @@ impl Web {
                     Err(e) => Response::error(400, format!("{e:#}")),
                 }
             }
+            ("POST", "/api/job/retry") => {
+                let body = json_body(req)?;
+                let id = body.get("id").and_then(Value::as_i64).context("missing job id")?;
+                match crate::jobs::retry(&mut self.db(&cfg)?, &cfg, id, "ui") {
+                    Ok(new_id) => Response::ok(json!({ "ok": true, "id": new_id })),
+                    Err(e) => Response::error(400, format!("{e:#}")),
+                }
+            }
+            ("GET", "/api/audit") => {
+                let kind = req.query.get("kind").map(String::as_str).filter(|k| !k.is_empty() && *k != "all");
+                let before = req.query.get("before").and_then(|b| b.parse().ok());
+                let limit = req.query.get("limit").and_then(|l| l.parse().ok()).unwrap_or(100usize).min(500);
+                Response::ok(audit_json(&self.db(&cfg)?, kind, before, limit)?)
+            }
             ("POST", "/api/job/cancel") => {
                 let body = json_body(req)?;
                 let id = body.get("id").and_then(Value::as_i64).context("missing job id")?;
@@ -517,7 +531,33 @@ pub fn inbox_json(db: &Db, cfg: &Config, days: u32) -> Result<Value> {
         out.push(json!({ "project": project_json(cfg, &id), "chats": chats }));
     }
     out.push(json!({ "project": null, "chats": groups.remove(&None).unwrap_or_default() }));
-    Ok(json!({ "days": days, "groups": out }))
+    let failed_sends = db.count_audit_since("send_failed", now_secs() - 86_400)?;
+    Ok(json!({ "days": days, "groups": out, "failed_sends_24h": failed_sends }))
+}
+
+/// Audit log entries, newest first, with chat names resolved.
+pub fn audit_json(db: &Db, kind: Option<&str>, before: Option<i64>, limit: usize) -> Result<Value> {
+    let mut names: HashMap<String, Option<String>> = HashMap::new();
+    let mut entries = Vec::new();
+    for e in db.audit_entries(kind, before, limit)? {
+        let chat_name = match e.chat_jid.as_deref() {
+            Some(jid) => match names.get(jid) {
+                Some(n) => n.clone(),
+                None => {
+                    let n = db.chat(jid)?.map(|c| crate::assist::display_name(&c));
+                    names.insert(jid.to_string(), n.clone());
+                    n
+                }
+            },
+            None => None,
+        };
+        entries.push(json!({
+            "id": e.id, "ts": e.ts, "kind": e.kind, "chat_jid": e.chat_jid, "chat_name": chat_name, "detail": e.detail,
+        }));
+    }
+    let kinds: Vec<Value> =
+        db.audit_kinds()?.into_iter().map(|(kind, count)| json!({ "kind": kind, "count": count })).collect();
+    Ok(json!({ "entries": entries, "kinds": kinds }))
 }
 
 fn job_json(db: &Db, cfg: &Config, j: &crate::db::JobRow) -> Result<Value> {
@@ -685,7 +725,11 @@ pub fn send_draft(db: &mut Db, cfg: &Config, body: &Value) -> Result<Response> {
     let client = DaemonClient::new(&cfg.pilot.whatsrust_url, cfg.whatsrust_token())?;
     let message_id = match client.send_text(&jid, text) {
         Ok(id) => id,
-        Err(e) => return Ok(Response::error(502, format!("send failed: {e:#}"))),
+        Err(e) => {
+            let error = format!("{e:#}");
+            db.audit_send_failure(&jid, "ui", &error, text, json!({ "draft_id": draft_id }))?;
+            return Ok(Response::error(502, format!("send failed: {error}")));
+        }
     };
     db.insert_message(
         &Message {

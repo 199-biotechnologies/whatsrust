@@ -243,3 +243,18 @@ select, .btn {
 fieldset.sub { border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px 12px; display: flex; flex-direction: column; gap: 10px; }
 fieldset.sub legend { font-size: 12px; color: var(--muted); padding: 0 4px; }
 .save-status.error { color: var(--danger); }
+
+/* audit log, stuck jobs */
+.nav-badge {
+  display: inline-block; min-width: 16px; padding: 0 5px; margin-left: 2px; border-radius: 8px;
+  background: var(--danger); color: #fff; font-size: 11px; line-height: 16px; text-align: center;
+}
+.nav-badge[hidden] { display: none; }
+.warn { color: var(--warn); }
+.warn-box { background: var(--warn-soft); color: var(--warn); padding: 10px 14px; border-radius: 8px; margin: 12px 0; }
+.nowrap { white-space: nowrap; }
+.row-failed td { background: var(--danger-soft); }
+.badge.audit-send_failed { background: var(--danger); color: #fff; border-color: transparent; }
+.badge.audit-agent { color: var(--violet); }
+.badge.audit-command { color: var(--info); }
+.badge.audit-send { color: var(--accent); }

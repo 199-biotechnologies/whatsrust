@@ -134,6 +134,29 @@ pub fn enqueue_fix(db: &mut Db, cfg: &Config, req: &Request<'_>) -> Result<i64> 
     })
 }
 
+/// Queue a fresh copy of a job that failed or was cancelled: same kind, project, question,
+/// chat and notify target, with the project's current agent. Returns the new job id.
+pub fn retry(db: &mut Db, cfg: &Config, id: i64, requested_by: &str) -> Result<i64> {
+    let job = db.job(id)?.with_context(|| format!("there is no job #{id}"))?;
+    if matches!(job.status.as_str(), "queued" | "running" | "done") {
+        bail!("job #{id} is {}; only failed or cancelled jobs can be retried", job.status);
+    }
+    let req = Request {
+        project: Some(&job.project_id),
+        question: &job.question,
+        chat_jid: job.chat_jid.as_deref(),
+        requested_by,
+        notify_jid: job.notify_jid.as_deref(),
+        parent: job.parent_id,
+    };
+    let new_id = match job.kind.as_str() {
+        "fix" => enqueue_fix(db, cfg, &req)?,
+        _ => enqueue_ask(db, cfg, &req)?,
+    };
+    db.add_job_event(new_id, "info", &format!("retry of job #{id}"))?;
+    Ok(new_id)
+}
+
 /// Automation 3: queue an agent answer for a question in `chat_jid`, unless the project is
 /// below level 3, has no agent, or a job already covers the chat's latest message.
 pub fn auto_ask(db: &mut Db, cfg: &Config, project: &Project, chat_jid: &str) -> Result<Option<i64>> {
@@ -251,7 +274,7 @@ pub fn run_job(handle: &ConfigHandle, job: JobRow, outbox: Option<&dyn Outbox>) 
 
     if let (Some(to), Some(outbox)) = (job.notify_jid.as_deref(), outbox) {
         let text = notification(&cfg, &db, &job, status, &outcome)?;
-        if let Err(e) = send_bot_message(&mut db, outbox, to, &text) {
+        if let Err(e) = send_bot_message(&mut db, outbox, to, &text, "job", json!({ "job": job.id })) {
             warn!(job = job.id, error = %format!("{e:#}"), "could not send the job result");
         }
     }
@@ -860,6 +883,14 @@ kind = "claude"
         assert_eq!(db.claim_next_job().unwrap().unwrap().id, b);
         assert_eq!(db.job(a).unwrap().unwrap().pr_url.as_deref(), Some("https://x/pull/1"));
         assert!(enqueue_ask(&mut db, &cfg, &req("app", Some(a))).unwrap_err().to_string().contains("only /ask"));
+
+        assert!(retry(&mut db, &cfg, a, "ui").unwrap_err().to_string().contains("only failed"));
+        db.finish_job(b, "failed", &JobOutcome { error: Some("boom".into()), ..Default::default() }).unwrap();
+        let r = retry(&mut db, &cfg, b, "ui").unwrap();
+        let again = db.job(r).unwrap().unwrap();
+        assert_eq!((again.kind.as_str(), again.project_id.as_str(), again.status.as_str()), ("fix", "app", "queued"));
+        assert_eq!(again.question, "make it faster");
+        assert!(retry(&mut db, &cfg, 999, "ui").is_err());
     }
 
     #[test]

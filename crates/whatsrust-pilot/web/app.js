@@ -81,6 +81,7 @@ async function loadInbox() {
   try {
     state.inbox = await api("/api/inbox");
     renderInbox();
+    auditBadge(state.inbox.failed_sends_24h || 0);
   } catch (e) {
     document.getElementById("inbox").replaceChildren(h("p", { class: "error pad" }, e.message));
   }
@@ -307,6 +308,32 @@ function duration(j) {
   return secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${secs % 60}s`;
 }
 
+const STUCK_SECS = 10 * 60;
+
+// A job queued for a long time: the worker is busy with another job (one at a time,
+// and one fix per project) or the pilot is not running its job worker.
+function stuck(j) {
+  return j.status === "queued" && Math.floor(Date.now() / 1000) - j.created_at > STUCK_SECS;
+}
+
+function retryButton(j) {
+  if (j.status !== "failed" && j.status !== "cancelled") return null;
+  return h("button", {
+    class: "btn",
+    title: "Queue the same request again, with the project's current agent",
+    onclick: async (e) => {
+      e.target.disabled = true;
+      try {
+        const r = await api("/api/job/retry", { id: j.id });
+        location.hash = `#/job/${r.id}`;
+      } catch (err) {
+        e.target.disabled = false;
+        alert(err.message);
+      }
+    },
+  }, "Retry");
+}
+
 function clipText(s, n) {
   return s.length > n ? s.slice(0, n) + "…" : s;
 }
@@ -417,7 +444,7 @@ async function renderJobs() {
         "tr",
         {},
         h("td", {}, h("a", { href: `#/job/${j.id}` }, `#${j.id}`)),
-        h("td", {}, jobStatus(j.status)),
+        h("td", {}, jobStatus(j.status), stuck(j) ? h("span", { class: "warn small", title: "Queued for more than 10 minutes" }, " ⚠ waiting") : null),
         h("td", {}, j.kind),
         h("td", {}, j.project.name),
         h("td", {}, j.agent),
@@ -440,6 +467,9 @@ async function renderJobs() {
         h("p", { class: "muted" }, "Coding agents working on your projects in throwaway copies of the code: questions answered read-only, fixes delivered as pull requests."),
         form,
         h("h3", {}, "Recent"),
+        d.jobs.some(stuck)
+          ? h("div", { class: "warn-box" }, "Some jobs have been queued for more than 10 minutes. Jobs run one at a time (and one fix per project), so a long job holds the others; cancel it if it is stuck. If nothing is running, check that the pilot is up and look at its log.")
+          : null,
         rows.length
           ? h("table", { class: "grid" }, h("tr", {}, ["", "Status", "Kind", "Project", "Agent", "Request", "Created", "Time"].map((t) => h("th", {}, t))), rows)
           : h("p", { class: "muted" }, "No jobs yet."),
@@ -488,7 +518,8 @@ async function renderJob(id) {
       h(
         "div",
         { class: "page" },
-        h("div", { class: "digest-head" }, h("h2", {}, `${fix ? "Fix" : "Question"} job #${j.id}`), jobStatus(j.status), cancel),
+        h("div", { class: "digest-head" }, h("h2", {}, `${fix ? "Fix" : "Question"} job #${j.id}`), jobStatus(j.status), cancel, retryButton(j)),
+        stuck(j) ? h("div", { class: "warn-box" }, "Queued for more than 10 minutes. Another job is probably running (one at a time, one fix per project); see the Jobs page.") : null,
         kv([
           ["Project", j.project.name],
           ["Agent", j.agent],
@@ -1014,6 +1045,86 @@ async function renderUsage() {
   }
 }
 
+// ---- audit log -------------------------------------------------------------------------
+
+const AUDIT_LABELS = { send_failed: "failed send", send: "sent", command: "command", agent: "agent job" };
+
+function auditBadge(n) {
+  const b = document.getElementById("audit-badge");
+  if (!b) return;
+  b.hidden = !n;
+  b.textContent = n > 99 ? "99+" : String(n);
+  b.title = `${n} WhatsApp message(s) the pilot could not send in the last 24 hours`;
+}
+
+function jobLink(id) {
+  return h("a", { href: `#/job/${id}` }, `job #${id}`);
+}
+
+function auditDetail(e) {
+  const d = e.detail || {};
+  switch (e.kind) {
+    case "send_failed":
+      return [
+        h("div", {}, h("span", { class: "error" }, d.error || "failed"), " · from ", d.origin || "?",
+          d.job ? [" ", jobLink(d.job)] : null, d.command ? ` /${d.command}` : null, d.draft_id ? ` (draft #${d.draft_id})` : null),
+        d.preview ? h("div", { class: "muted small" }, clipText(d.preview, 160)) : null,
+      ];
+    case "command":
+      return `/${d.command}${d.args ? " " + clipText(d.args, 80) : ""} · ${d.status}${d.sender ? " · " + d.sender.split("@")[0] : ""}`;
+    case "agent":
+      return [jobLink(d.job), ` ${d.kind || "ask"} on ${d.project} with ${d.agent} · ${d.status}`,
+        d.pr ? [" · ", h("a", { href: d.pr, target: "_blank", rel: "noopener noreferrer" }, "pull request")] : null];
+    case "send":
+      return `${d.chars} characters${d.draft_id ? ` · draft #${d.draft_id}` : ""}`;
+    default:
+      return h("code", { class: "small" }, JSON.stringify(d));
+  }
+}
+
+async function renderAudit({ more = false } = {}) {
+  const main = document.getElementById("main");
+  const a = state.audit || (state.audit = { kind: "all", entries: [], kinds: [], done: false });
+  try {
+    const before = more && a.entries.length ? `&before=${a.entries[a.entries.length - 1].id}` : "";
+    const d = await api(`/api/audit?kind=${encodeURIComponent(a.kind)}&limit=100${before}`);
+    a.entries = more ? a.entries.concat(d.entries) : d.entries;
+    a.kinds = d.kinds;
+    a.done = d.entries.length < 100;
+    const filter = h(
+      "select",
+      { "aria-label": "Kind", onchange: (e) => { a.kind = e.target.value; renderAudit(); } },
+      h("option", { value: "all" }, "All kinds"),
+      a.kinds.map((k) => h("option", { value: k.kind, selected: k.kind === a.kind }, `${AUDIT_LABELS[k.kind] || k.kind} (${k.count})`)),
+    );
+    const rows = a.entries.map((e) =>
+      h(
+        "tr",
+        { class: e.kind === "send_failed" ? "row-failed" : null },
+        h("td", { class: "muted small nowrap" }, fmtTime(e.ts)),
+        h("td", {}, h("span", { class: `badge audit-${e.kind}` }, AUDIT_LABELS[e.kind] || e.kind)),
+        h("td", {}, e.chat_jid ? h("a", { href: chatHref(e.chat_jid) }, e.chat_name || e.chat_jid.split("@")[0]) : ""),
+        h("td", {}, auditDetail(e)),
+      ),
+    );
+    main.replaceChildren(
+      h(
+        "div",
+        { class: "page" },
+        h("h2", {}, "Audit log"),
+        h("p", { class: "muted" }, "What the pilot did on your behalf: commands it ran, agent jobs, messages it sent, and sends that failed."),
+        h("div", { class: "controls" }, filter),
+        rows.length
+          ? h("table", { class: "grid" }, h("tr", {}, ["When", "Kind", "Chat", "Detail"].map((t) => h("th", {}, t))), rows)
+          : h("p", { class: "muted" }, "Nothing recorded yet."),
+        a.done ? null : h("button", { class: "btn", onclick: () => renderAudit({ more: true }) }, "Load older"),
+      ),
+    );
+  } catch (e) {
+    main.replaceChildren(h("p", { class: "error pad" }, e.message));
+  }
+}
+
 // ---- routing and live updates ----------------------------------------------------------
 
 function parseRoute() {
@@ -1021,6 +1132,7 @@ function parseRoute() {
   if (hash.startsWith("chat/")) return { view: "chat", jid: decodeURIComponent(hash.slice(5)) };
   if (hash === "settings") return { view: "settings" };
   if (hash === "usage") return { view: "usage" };
+  if (hash === "audit") return { view: "audit" };
   if (hash === "digest") return { view: "digest" };
   if (hash === "jobs") return { view: "jobs" };
   if (hash.startsWith("job/")) return { view: "job", id: Number(hash.slice(4)) };
@@ -1043,6 +1155,7 @@ function route() {
     loadChat(state.route.jid);
   } else if (state.route.view === "settings") renderSettings();
   else if (state.route.view === "usage") renderUsage();
+  else if (state.route.view === "audit") renderAudit();
   else if (state.route.view === "digest") renderDigest();
   else if (state.route.view === "jobs") renderJobs();
   else if (state.route.view === "job") renderJob(state.route.id);
@@ -1061,6 +1174,7 @@ function onChanged() {
       else loadChat(state.route.jid, { keepScroll: true });
     }
     if (state.route.view === "usage") renderUsage();
+    if (state.route.view === "audit" && !(state.audit && state.audit.entries.length > 100)) renderAudit();
     if (state.route.view === "digest") renderDigest();
     if (state.route.view === "jobs" || state.route.view === "job") {
       if (composerFocused()) state.refreshAfterBlur = true;
