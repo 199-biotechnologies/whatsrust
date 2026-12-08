@@ -228,7 +228,7 @@ pub struct Project {
     pub pr: PrSettings,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrSettings {
     #[serde(default)]
@@ -238,6 +238,12 @@ pub struct PrSettings {
     /// Optional test command run in the worktree before opening a PR.
     #[serde(default)]
     pub test_command: Option<String>,
+}
+
+impl Default for PrSettings {
+    fn default() -> Self {
+        Self { enabled: false, base: default_base_branch(), test_command: None }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -258,7 +264,7 @@ pub struct Agent {
     pub api_key_env: Option<String>,
 }
 
-/// Agent jobs (`/ask`): where their throwaway git worktrees live and how many run at once.
+/// Agent jobs (`/ask`, `/fix`): where their throwaway git worktrees live and how many run at once.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobsSection {
@@ -272,11 +278,20 @@ pub struct JobsSection {
     /// Time limit of a read-only `/ask` job (also capped by the agent's `timeout_secs`).
     #[serde(default = "default_ask_timeout")]
     pub ask_timeout_secs: u64,
+    /// Time limit of a write `/fix` job, agent run and tests together (also capped by the
+    /// agent's `timeout_secs`).
+    #[serde(default = "default_fix_timeout")]
+    pub fix_timeout_secs: u64,
 }
 
 impl Default for JobsSection {
     fn default() -> Self {
-        Self { worktree_dir: None, max_concurrent: default_max_concurrent(), ask_timeout_secs: default_ask_timeout() }
+        Self {
+            worktree_dir: None,
+            max_concurrent: default_max_concurrent(),
+            ask_timeout_secs: default_ask_timeout(),
+            fix_timeout_secs: default_fix_timeout(),
+        }
     }
 }
 
@@ -291,6 +306,9 @@ fn default_max_concurrent() -> usize {
 }
 fn default_ask_timeout() -> u64 {
     600
+}
+fn default_fix_timeout() -> u64 {
+    1800
 }
 
 fn default_whatsrust_url() -> String {
@@ -392,6 +410,9 @@ impl Config {
         }
         if !(30..=7200).contains(&self.jobs.ask_timeout_secs) {
             errors.push(format!("jobs.ask_timeout_secs must be 30-7200 (got {})", self.jobs.ask_timeout_secs));
+        }
+        if !(60..=14400).contains(&self.jobs.fix_timeout_secs) {
+            errors.push(format!("jobs.fix_timeout_secs must be 60-14400 (got {})", self.jobs.fix_timeout_secs));
         }
 
         if !self.pilot.whatsrust_url.starts_with("http://") {
@@ -500,6 +521,16 @@ impl Config {
             }
             if p.pr.enabled && p.agent.is_none() {
                 errors.push(format!("projects {:?}: pr.enabled needs an agent", p.id));
+            }
+            let base_ok = !p.pr.base.is_empty()
+                && !p.pr.base.starts_with(['-', '/'])
+                && !p.pr.base.contains("..")
+                && p.pr.base.chars().all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c));
+            if !base_ok {
+                errors.push(format!("projects {:?}: pr.base {:?} is not a valid branch name", p.id, p.pr.base));
+            }
+            if p.pr.test_command.as_deref().is_some_and(|c| c.trim().is_empty()) {
+                errors.push(format!("projects {:?}: pr.test_command is empty", p.id));
             }
             for jid in &p.chats {
                 if !jid.contains('@') {

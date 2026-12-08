@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS messages (
@@ -98,7 +98,7 @@ const SCHEMA_V5: &str = "
 -- Agent jobs. Rows are the queue: the runner picks up `queued` jobs, oldest first.
 CREATE TABLE IF NOT EXISTS jobs (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind             TEXT NOT NULL,           -- ask
+    kind             TEXT NOT NULL,           -- ask | fix
     project_id       TEXT NOT NULL,
     agent_id         TEXT NOT NULL,
     chat_jid         TEXT,                    -- chat the question is about; its reply becomes a draft there
@@ -131,6 +131,13 @@ CREATE TABLE IF NOT EXISTS job_events (
     text    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_job_events_job ON job_events(job_id, id);
+";
+
+const SCHEMA_V6: &str = "
+-- Fix jobs: the branch the agent worked on, the pull request opened from it, the test result.
+ALTER TABLE jobs ADD COLUMN branch TEXT;
+ALTER TABLE jobs ADD COLUMN pr_url TEXT;
+ALTER TABLE jobs ADD COLUMN test_status TEXT;   -- passed | failed | none
 ";
 
 const SCHEMA_V3: &str = "
@@ -265,6 +272,9 @@ impl Db {
         }
         if version < 5 {
             conn.execute_batch(&format!("BEGIN; {SCHEMA_V5} PRAGMA user_version = 5; COMMIT;"))?;
+        }
+        if version < 6 {
+            conn.execute_batch(&format!("BEGIN; {SCHEMA_V6} PRAGMA user_version = 6; COMMIT;"))?;
         }
         // Only when something changed: writing user_version is a commit that bumps every other
         // connection's `data_version`, which the web UI reads as "the database changed".
@@ -711,11 +721,19 @@ impl Db {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// Claim the oldest queued job: it becomes `running`.
+    /// Claim the oldest queued job: it becomes `running`. A fix job waits while another fix job
+    /// of the same project runs (one writer per project).
     pub fn claim_next_job(&mut self) -> Result<Option<JobRow>> {
         let tx = self.conn.transaction()?;
         let id: Option<i64> = tx
-            .query_row("SELECT id FROM jobs WHERE status = 'queued' ORDER BY id LIMIT 1", [], |r| r.get(0))
+            .query_row(
+                "SELECT id FROM jobs q WHERE status = 'queued'
+                   AND NOT (kind = 'fix' AND EXISTS (SELECT 1 FROM jobs r WHERE r.status = 'running'
+                            AND r.kind = 'fix' AND r.project_id = q.project_id))
+                 ORDER BY id LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
             .optional()?;
         let Some(id) = id else { return Ok(None) };
         tx.execute("UPDATE jobs SET status = 'running', started_at = ?2 WHERE id = ?1", params![id, now_secs()])?;
@@ -741,6 +759,11 @@ impl Db {
         Ok(())
     }
 
+    pub fn set_job_branch(&mut self, id: i64, branch: &str) -> Result<()> {
+        self.conn.execute("UPDATE jobs SET branch = ?2 WHERE id = ?1", params![id, branch])?;
+        Ok(())
+    }
+
     pub fn set_job_session(&mut self, id: i64, session: &str) -> Result<()> {
         self.conn
             .execute("UPDATE jobs SET session_id = ?2 WHERE id = ?1 AND session_id IS NOT ?2", params![id, session])?;
@@ -750,9 +773,10 @@ impl Db {
     /// Record the end of a job. `status`: done | failed | cancelled.
     pub fn finish_job(&mut self, id: i64, status: &str, out: &JobOutcome) -> Result<()> {
         self.conn.execute(
-            "UPDATE jobs SET status = ?2, reply = ?3, notes = ?4, error = ?5, draft_id = ?6, finished_at = ?7
+            "UPDATE jobs SET status = ?2, reply = ?3, notes = ?4, error = ?5, draft_id = ?6, finished_at = ?7,
+                             pr_url = ?8, test_status = ?9
              WHERE id = ?1",
-            params![id, status, out.reply, out.notes, out.error, out.draft_id, now_secs()],
+            params![id, status, out.reply, out.notes, out.error, out.draft_id, now_secs(), out.pr_url, out.test_status],
         )?;
         Ok(())
     }
@@ -1156,6 +1180,9 @@ pub struct JobRow {
     pub created_at: i64,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
+    pub branch: Option<String>,
+    pub pr_url: Option<String>,
+    pub test_status: Option<String>,
 }
 
 /// How a job ended, for [`Db::finish_job`].
@@ -1165,6 +1192,9 @@ pub struct JobOutcome {
     pub notes: Option<String>,
     pub error: Option<String>,
     pub draft_id: Option<i64>,
+    pub pr_url: Option<String>,
+    /// passed | failed | none (fix jobs).
+    pub test_status: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1176,7 +1206,8 @@ pub struct JobEvent {
 }
 
 const JOB_COLUMNS: &str = "id, kind, project_id, agent_id, chat_jid, requested_by, notify_jid, question, parent_id,
-    thread_id, session_id, worktree, status, reply, notes, error, draft_id, created_at, started_at, finished_at";
+    thread_id, session_id, worktree, status, reply, notes, error, draft_id, created_at, started_at, finished_at,
+    branch, pr_url, test_status";
 
 fn job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
     Ok(JobRow {
@@ -1200,6 +1231,9 @@ fn job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
         created_at: r.get(17)?,
         started_at: r.get(18)?,
         finished_at: r.get(19)?,
+        branch: r.get(20)?,
+        pr_url: r.get(21)?,
+        test_status: r.get(22)?,
     })
 }
 

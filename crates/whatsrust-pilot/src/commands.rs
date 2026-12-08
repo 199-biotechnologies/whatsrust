@@ -18,12 +18,11 @@ use crate::assist::{self, display_name, ChatMatch};
 use crate::config::{same_user, ConfigHandle};
 use crate::db::{now_secs, ChatRow, Db, Message, ProjectSource, Source};
 use crate::http::DaemonClient;
-use crate::jobs::Ask;
+use crate::jobs::Request;
 use crate::triage::Triage;
 
-/// Commands that run; the rest of `config::COMMANDS` answer "not available yet".
-const RUNNABLE: &[&str] = &["help", "resume", "digest", "draft", "tag", "ask", "jobs", "cancel"];
-const LATER: &[&str] = &["fix"];
+/// Commands the router runs.
+const RUNNABLE: &[&str] = &["help", "resume", "digest", "draft", "tag", "ask", "fix", "jobs", "cancel"];
 const MAX_AGE_SECS: i64 = 600;
 
 /// A stored live message that starts with `/`.
@@ -123,7 +122,7 @@ impl Commands {
         }
 
         let owner = m.from_me || cfg.is_owner(&sender);
-        let known = RUNNABLE.contains(&cmd.as_str()) || LATER.contains(&cmd.as_str());
+        let known = RUNNABLE.contains(&cmd.as_str());
         // The owner may run anything (and is told about unknown commands). Others need the
         // command in their `[[senders]]` entry; `/help` is open to every listed sender.
         let listed = cfg.senders.iter().any(|s| same_user(&s.jid, &sender));
@@ -231,6 +230,7 @@ impl Commands {
                 }
             }
             "ask" => self.ask(args, m),
+            "fix" => self.fix(args, m),
             "jobs" => {
                 let jobs = self.triage.db().jobs(None, 8)?;
                 if jobs.is_empty() {
@@ -264,7 +264,7 @@ impl Commands {
                     bail!("job #{id} is not queued or running")
                 }
             }
-            other => bail!("/{other} is not available yet; it arrives with fix jobs (phase 6)."),
+            other => bail!("/{other} is not available"),
         }
     }
 
@@ -291,7 +291,7 @@ impl Commands {
             let id = crate::jobs::enqueue_ask(
                 db,
                 &cfg,
-                &Ask {
+                &Request {
                     project: None,
                     question,
                     chat_jid: None,
@@ -329,7 +329,7 @@ impl Commands {
         let id = crate::jobs::enqueue_ask(
             db,
             &cfg,
-            &Ask {
+            &Request {
                 project: Some(&project),
                 question,
                 chat_jid: chat_jid.as_deref(),
@@ -342,6 +342,55 @@ impl Commands {
         let about = chat.as_ref().map(|c| format!(", about the chat with *{}*", display_name(c))).unwrap_or_default();
         let draft = if chat.is_some() { " and is saved as a draft there" } else { "" };
         Ok(format!("Job #{id} queued: {agent} will look at {project}{about}. The answer comes here{draft}. /cancel {id} to stop."))
+    }
+
+    /// `/fix <project> <task>`, or `/fix <task>` in a chat tagged with a project (the chat is
+    /// context). Queues a write job; the result is a pull request, reported to the self-chat.
+    fn fix(&mut self, args: &str, m: &CommandMsg) -> Result<String> {
+        const USAGE: &str = "usage: /fix <project> <what to change>";
+        let cfg = self.cfg.current();
+        let sender = if m.from_me { cfg.self_chat() } else { m.sender_jid.clone() };
+        let requested_by = format!("whatsapp:{sender}");
+        let notify = cfg.self_chat();
+        let args = args.trim();
+        let chat = if cfg.is_owner(&m.chat_jid) { None } else { self.triage.db().chat(&m.chat_jid)? };
+        let (first, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+        let (project, task) = match cfg.projects.iter().find(|p| p.id.eq_ignore_ascii_case(first)) {
+            Some(p) => (p.id.clone(), rest.trim()),
+            None => match chat.as_ref().and_then(|c| c.project_id.clone()) {
+                Some(p) if !args.is_empty() => (p, args),
+                _ => {
+                    let ids: Vec<&str> = cfg.projects.iter().filter(|p| p.pr.enabled).map(|p| p.id.as_str()).collect();
+                    bail!(
+                        "which project? {USAGE} (projects with pull requests enabled: {})",
+                        if ids.is_empty() { "none".into() } else { ids.join(", ") }
+                    )
+                }
+            },
+        };
+        if task.is_empty() {
+            bail!(USAGE);
+        }
+        let chat_jid = chat.as_ref().map(|c| c.chat_jid.clone());
+        let id = crate::jobs::enqueue_fix(
+            self.triage.db_mut(),
+            &cfg,
+            &Request {
+                project: Some(&project),
+                question: task,
+                chat_jid: chat_jid.as_deref(),
+                requested_by: &requested_by,
+                notify_jid: Some(&notify),
+                parent: None,
+            },
+        )?;
+        let p = cfg.project(&project);
+        let agent = p.and_then(|p| p.agent.clone()).unwrap_or_default();
+        let base = p.map(|p| p.pr.base.clone()).unwrap_or_default();
+        Ok(format!(
+            "Job #{id} queued: {agent} will change {project} on a new branch from {base} and open a pull request \
+             for you to review. Nothing is merged. The result comes here. /cancel {id} to stop."
+        ))
     }
 
     /// The chat named in `args`, else the chat the command was sent in (not the self-chat).
@@ -431,6 +480,7 @@ Commands (replies come here, to your own chat):
 /tag <chat> <project|none> — set a chat's project. In a chat: /tag <project>
 /ask <project> <question> — a coding agent reads the project (read-only) and answers here. In a chat: /ask <question>, the answer is also saved as a draft
 /ask #<job> <question> — follow up on a job's answer
+/fix <project> <what to change> — a coding agent changes the project on a new branch and opens a pull request for you to review. In a chat: /fix <what to change>
 /jobs — recent agent jobs; /cancel <job> — stop one
 /help — this list
 Nothing is ever sent to your contacts without your Approve & Send.";
@@ -581,10 +631,12 @@ workdir = "."
             .unwrap()
             .is_none());
         assert_eq!(sent.lock().unwrap().len(), 1);
-        // The owner gets told about unknown and later commands.
+        // The owner gets told about unknown commands and missing arguments.
         let me = "9@s.whatsapp.net";
         assert!(c.handle(&cmd("O1", me, me, true, "/foo")).unwrap().unwrap().contains("unknown command"));
-        assert!(c.handle(&cmd("O2", me, me, true, "/fix bug")).unwrap().unwrap().contains("not available yet"));
+        assert!(c.handle(&cmd("O2", me, me, true, "/fix bug")).unwrap().unwrap().contains("which project?"));
+        let r = c.handle(&cmd("O4", me, me, true, "/fix shop make it faster")).unwrap().unwrap();
+        assert!(r.contains("has no agent configured"), "{r}");
         // Stale commands (replays) are ignored.
         let mut old = cmd("O3", me, me, true, "/help");
         old.timestamp -= 3600;

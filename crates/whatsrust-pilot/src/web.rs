@@ -28,7 +28,7 @@ use tracing::{debug, info, warn};
 use crate::config::{bare_jid, normalize_jid, Config, ConfigHandle};
 use crate::db::{now_secs, ChatRow, Db, DraftRow, Message, ProjectSource, Source, SummaryRow};
 use crate::http::DaemonClient;
-use crate::jobs::Ask;
+use crate::jobs::Request as JobRequest;
 use crate::triage::{utc_day, Outcome, Triage};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -328,8 +328,37 @@ impl Web {
                 match crate::jobs::enqueue_ask(
                     &mut db,
                     &cfg,
-                    &Ask { project, question, chat_jid: jid.as_deref(), requested_by: "ui", notify_jid: None, parent },
+                    &JobRequest {
+                        project,
+                        question,
+                        chat_jid: jid.as_deref(),
+                        requested_by: "ui",
+                        notify_jid: None,
+                        parent,
+                    },
                 ) {
+                    Ok(id) => Response::ok(json!({ "ok": true, "id": id })),
+                    Err(e) => Response::error(400, format!("{e:#}")),
+                }
+            }
+            ("POST", "/api/job/fix") => {
+                let body = json_body(req)?;
+                let mut db = self.db(&cfg)?;
+                let jid = match body.get("jid").and_then(Value::as_str).filter(|j| !j.is_empty()) {
+                    Some(j) => Some(chat_param(&db, Some(j))?),
+                    None => None,
+                };
+                let project = body.get("project").and_then(Value::as_str).filter(|p| !p.is_empty());
+                let task = body.get("task").and_then(Value::as_str).unwrap_or("");
+                let request = JobRequest {
+                    project,
+                    question: task,
+                    chat_jid: jid.as_deref(),
+                    requested_by: "ui",
+                    notify_jid: None,
+                    parent: None,
+                };
+                match crate::jobs::enqueue_fix(&mut db, &cfg, &request) {
                     Ok(id) => Response::ok(json!({ "ok": true, "id": id })),
                     Err(e) => Response::error(400, format!("{e:#}")),
                 }
@@ -488,16 +517,19 @@ fn job_json(db: &Db, cfg: &Config, j: &crate::db::JobRow) -> Result<Value> {
         "created_at": j.created_at,
         "started_at": j.started_at,
         "finished_at": j.finished_at,
+        "branch": j.branch,
+        "pr_url": j.pr_url,
+        "test_status": j.test_status,
     }))
 }
 
-/// Projects that can run `/ask` jobs (they have an agent).
+/// Projects that can run agent jobs (they have an agent); `fix` when they may open PRs.
 fn agent_projects(cfg: &Config) -> Value {
     Value::Array(
         cfg.projects
             .iter()
             .filter(|p| p.agent.is_some())
-            .map(|p| json!({ "id": p.id, "name": p.name, "agent": p.agent }))
+            .map(|p| json!({ "id": p.id, "name": p.name, "agent": p.agent, "fix": p.pr.enabled, "base": p.pr.base }))
             .collect(),
     )
 }
@@ -583,6 +615,7 @@ pub fn chat_json(db: &mut Db, cfg: &Config, jid: &str, before: Option<i64>, limi
         "draft": db.pending_draft(jid)?.as_ref().map(draft_json),
         "projects": cfg.projects.iter().map(|p| json!({ "id": p.id, "name": p.name })).collect::<Vec<_>>(),
         "agent": c.project_id.as_deref().and_then(|id| cfg.project(id)).and_then(|p| p.agent.clone()),
+        "fix": c.project_id.as_deref().and_then(|id| cfg.project(id)).is_some_and(|p| p.agent.is_some() && p.pr.enabled),
         "jobs": db.jobs(Some(jid), 5)?.iter().map(|j| job_json(db, cfg, j)).collect::<Result<Vec<_>>>()?,
     })))
 }
