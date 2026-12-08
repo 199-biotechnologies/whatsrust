@@ -546,8 +546,17 @@ workdir = "."
         assert_eq!(parse("/home/user/file"), None);
         assert_eq!(parse("/ "), None);
         assert_eq!(parse("hello /resume"), None);
-        assert_eq!(parse_digest_args("shop 3d").unwrap(), (Some("shop".into()), 72));
+    }
+
+    #[test]
+    fn parses_digest_args() {
         assert_eq!(parse_digest_args("").unwrap(), (None, 24));
+        assert_eq!(parse_digest_args("3d").unwrap(), (None, 72));
+        assert_eq!(parse_digest_args("12h").unwrap(), (None, 12));
+        assert_eq!(parse_digest_args("all").unwrap(), (None, 24));
+        assert_eq!(parse_digest_args("9999").unwrap(), (Some("9999".into()), 24));
+        assert_eq!(parse_digest_args("shop 3d").unwrap(), (Some("shop".into()), 72));
+        assert_eq!(parse_digest_args("3d shop").unwrap(), (Some("shop".into()), 72));
         assert_eq!(parse_digest_args("12h all").unwrap(), (None, 12));
     }
 
