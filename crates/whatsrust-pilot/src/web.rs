@@ -392,6 +392,34 @@ impl Web {
                 send_draft(&mut db, &cfg, &body)?
             }
             ("GET", "/api/settings") => Response::ok(settings_json(&cfg, &self.cfg)),
+            ("POST", "/api/settings/entry") | ("POST", "/api/settings/delete") | ("POST", "/api/settings/section") => {
+                let body = json_body(req)?;
+                let empty = serde_json::Map::new();
+                let values = body.get("values").and_then(Value::as_object).unwrap_or(&empty);
+                let str_of = |k: &str| body.get(k).and_then(Value::as_str);
+                let result = match req.path.as_str() {
+                    "/api/settings/entry" => {
+                        crate::settings::Entry::parse(str_of("entry").unwrap_or("")).and_then(|e| {
+                            crate::settings::save_entry(
+                                &self.cfg,
+                                e,
+                                str_of("original").filter(|s| !s.is_empty()),
+                                values,
+                            )
+                        })
+                    }
+                    "/api/settings/delete" => crate::settings::Entry::parse(str_of("entry").unwrap_or(""))
+                        .and_then(|e| crate::settings::delete_entry(&self.cfg, e, str_of("key").unwrap_or(""))),
+                    _ => crate::settings::save_section(&self.cfg, str_of("section").unwrap_or(""), values),
+                };
+                match result {
+                    Ok(()) => {
+                        let fresh = self.cfg.current();
+                        Response::ok(settings_json(&fresh, &self.cfg))
+                    }
+                    Err(e) => Response::error(400, format!("{e:#}")),
+                }
+            }
             ("GET", "/api/usage") => Response::ok(usage_json(&self.db(&cfg)?, &cfg)?),
             ("GET", _) if req.path.starts_with("/api/") => Response::error(404, "not found"),
             ("GET", _) => Response::asset("text/html; charset=utf-8", INDEX_HTML),
@@ -734,9 +762,24 @@ pub fn settings_json(cfg: &Config, handle: &ConfigHandle) -> Value {
             "keywords": p.keywords,
             "agent": p.agent,
             "pr": p.pr.enabled,
+            "pr_base": p.pr.base,
+            "test_command": p.pr.test_command,
+            "brief": p.brief.as_ref().map(|b| b.display().to_string()),
         })).collect::<Vec<_>>(),
         "senders": cfg.senders.iter().map(|s| json!({ "jid": s.jid, "name": s.name, "allow": s.allow })).collect::<Vec<_>>(),
-        "agents": cfg.agents.iter().map(|a| json!({ "id": a.id, "kind": a.kind, "model": a.model })).collect::<Vec<_>>(),
+        "agents": cfg.agents.iter().map(|a| json!({
+            "id": a.id, "kind": a.kind, "model": a.model, "timeout_secs": a.timeout_secs,
+            "api_key_env": a.api_key_env, "command": a.command,
+        })).collect::<Vec<_>>(),
+        "jobs": {
+            "worktree_dir": cfg.jobs.worktree_dir().display().to_string(),
+            "max_concurrent": cfg.jobs.max_concurrent,
+            "ask_timeout_secs": cfg.jobs.ask_timeout_secs,
+            "fix_timeout_secs": cfg.jobs.fix_timeout_secs,
+        },
+        "editable": handle.path().is_some(),
+        "commands": crate::config::COMMANDS,
+        "agent_kinds": crate::config::AGENT_KINDS,
     })
 }
 

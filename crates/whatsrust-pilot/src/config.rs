@@ -747,6 +747,37 @@ impl ConfigHandle {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).path.clone()
     }
 
+    /// Change the config file with `edit`, keeping its comments and layout. The result is
+    /// validated like a file loaded at startup before it replaces the file; an invalid result
+    /// leaves the file untouched and returns the validation error. Takes effect at once.
+    pub fn edit_file(&self, edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>) -> Result<()> {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let path = st.path.clone().context("this config is not backed by a file")?;
+        let raw = std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
+        let mut doc: toml_edit::DocumentMut = raw.parse().context("the config file is not valid TOML")?;
+        edit(&mut doc)?;
+        let new = doc.to_string();
+        // Next to the real file, so relative paths resolve the same way.
+        let tmp =
+            path.with_file_name(format!(".{}.edit", path.file_name().and_then(|n| n.to_str()).unwrap_or("pilot.toml")));
+        std::fs::write(&tmp, &new).with_context(|| format!("cannot write {}", tmp.display()))?;
+        let cfg = match Config::load(&tmp) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                // Name the real file, not the temporary copy.
+                let msg = format!("{e:#}").replace(&tmp.display().to_string(), &path.display().to_string());
+                bail!("not saved: {msg}");
+            }
+        };
+        std::fs::rename(&tmp, &path).with_context(|| format!("cannot replace {}", path.display()))?;
+        tracing::info!(path = %path.display(), "config saved from the web UI");
+        st.config = Arc::new(cfg);
+        st.mtime = mtime_of(&path);
+        st.last_error = None;
+        Ok(())
+    }
+
     /// The validation error of the file on disk, when an edit was rejected.
     pub fn last_error(&self) -> Option<String> {
         self.current();

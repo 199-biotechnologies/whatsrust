@@ -230,7 +230,7 @@ Served by the pilot (static assets embedded in the binary, a small frontend with
 - **Chat view:** messages on the left; on the right the summary, open items, draft editor with Approve & Send / Regenerate / Discard, and project selector.
 - **Ask box:** "resume", "help me answer", free question about the chat or project.
 - **Jobs:** live agent output, status, PR links, cancel.
-- **Settings:** projects, senders allowlist, automation levels, agents, with validation errors shown.
+- **Settings:** projects, senders allowlist, automation levels, agents, LLM, triage and job limits, editable in the UI. Each save edits `pilot.toml` with `toml_edit` (comments and layout kept), is validated like a startup load on a temporary copy next to the file, and only then replaces it; it applies at once. `[pilot]` (bind, database, daemon URL, owners) and an agent's `command` stay file-only: the first need a restart, the second names a program to run.
 - **Digest:** per project, since a chosen time.
 
 ## Security
