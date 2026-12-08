@@ -224,3 +224,5 @@ select, .btn {
 .job-events { list-style: none; padding: 0; margin: 0; font-size: 13px; display: flex; flex-direction: column; gap: 3px; }
 .job-events li { overflow-wrap: anywhere; }
 .job-events .ev-stderr, .job-events .ev-error { color: var(--danger); }
+
+.pr-link { font-weight: 600; }

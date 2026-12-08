@@ -51,11 +51,14 @@ allow = ["resume", "digest", "draft", "ask", "fix", "tag", "jobs", "cancel"]
 # labels = ["Dev"]
 # keywords = ["whatsrust", "bridge"]
 # automation = 1                  # 0 store only, 1 summary+tag, 2 +drafts, 3 +read-only agent answers
-# agent = "codex"                # agent for /ask: answers from a read-only copy of the code
-# pr = { enabled = true, base = "main" }
+# agent = "codex"                # agent for /ask (read-only answers) and /fix
+# /fix: the agent edits a new branch pilot/<job>-<slug> from origin/<base>; the pilot runs
+# test_command, commits, pushes the branch and opens a PR with gh (a draft if tests fail).
+# Uses your own git and gh logins. Never pushes to the base branch, never merges.
+# pr = { enabled = true, base = "main", test_command = "cargo test -p whatsrust-pilot" }
 
 # Native CLIs only, logged in once by you (run each once in a terminal). The pilot never
-# reads or reuses their logins. Jobs run read-only in a throwaway git worktree.
+# reads or reuses their logins. Every job runs in its own throwaway git worktree.
 # [[agents]]
 # id = "claude"
 # kind = "claude"     # claude | codex | agy | generic
@@ -69,10 +72,11 @@ allow = ["resume", "digest", "draft", "ask", "fix", "tag", "jobs", "cancel"]
 #
 # [[agents]]
 # id = "agy"          # Antigravity: headless it cannot run shell commands, so /ask often
-# kind = "agy"        # stops early. Prefer claude or codex for /ask.
+# kind = "agy"        # stops early, and /fix can only edit files. Prefer claude or codex.
 # model = "gemini-3.5-flash"
 
 # [jobs]
 # worktree_dir = "C:/pilot-jobs"   # default: <temp>/whatsrust-pilot-jobs; must be outside every project
 # max_concurrent = 2
 # ask_timeout_secs = 600
+# fix_timeout_secs = 1800          # agent run and tests of a /fix job; one /fix per project at a time

@@ -323,12 +323,16 @@ function askInput(key, placeholder) {
   }, state.asks[key] || "");
 }
 
-async function submitAsk(key, body, btn) {
-  const question = (state.asks[key] || "").trim();
-  if (!question) return;
+// kind "ask": read-only question; "fix": the agent changes the code and opens a pull request.
+async function submitAsk(key, body, btn, kind = "ask") {
+  const text = (state.asks[key] || "").trim();
+  if (!text) return;
+  if (kind === "fix" && !confirm("Start a fix job? The agent will change the code on a new branch, push it and open a pull request for you to review. Nothing is merged.")) return;
   btn.disabled = true;
   try {
-    const r = await api("/api/job/ask", { ...body, question });
+    const r = kind === "fix"
+      ? await api("/api/job/fix", { ...body, task: text })
+      : await api("/api/job/ask", { ...body, question: text });
     state.asks[key] = "";
     location.hash = `#/job/${r.id}`;
   } catch (e) {
@@ -351,7 +355,14 @@ function askBox(data) {
       ? [
           h("p", { class: "muted small" }, `${data.agent} reads ${c.project_id} (read-only) and answers; the answer becomes this chat's draft.`),
           askInput(key, "Question, e.g. does the app support exporting to PDF?"),
-          h("div", { class: "controls" }, h("button", { class: "btn", onclick: (e) => submitAsk(key, { jid: c.jid, project: c.project_id }, e.target) }, "Ask")),
+          h(
+            "div",
+            { class: "controls" },
+            h("button", { class: "btn", onclick: (e) => submitAsk(key, { jid: c.jid, project: c.project_id }, e.target) }, "Ask"),
+            data.fix
+              ? h("button", { class: "btn", title: "Change the code and open a pull request, with this chat as context", onclick: (e) => submitAsk(key, { jid: c.jid, project: c.project_id }, e.target, "fix") }, "Fix → PR")
+              : null,
+          ),
         ]
       : h("p", { class: "muted small" }, "This chat's project has no agent."),
     jobs.length
@@ -366,23 +377,39 @@ async function renderJobs() {
   try {
     const d = await api("/api/jobs");
     const key = "new";
-    if (!state.askProject && d.projects.length) state.askProject = d.projects[0].id;
+    if (!d.projects.some((p) => p.id === state.askProject)) state.askProject = d.projects.length ? d.projects[0].id : null;
+    const selected = d.projects.find((p) => p.id === state.askProject);
+    const canFix = !!(selected && selected.fix);
     const form = d.projects.length
       ? h(
           "div",
           { class: "keep-focus" },
-          h("h3", {}, "New question"),
+          h("h3", {}, "New job"),
           h(
             "div",
             { class: "controls" },
             h(
               "select",
-              { onchange: (e) => { state.askProject = e.target.value; }, "aria-label": "Project" },
+              { onchange: (e) => { state.askProject = e.target.value; renderJobs(); }, "aria-label": "Project" },
               d.projects.map((p) => h("option", { value: p.id, selected: p.id === state.askProject }, `${p.name} · ${p.agent}`)),
             ),
           ),
-          askInput(key, "What do you want to know about the project?"),
-          h("div", { class: "controls" }, h("button", { class: "btn", onclick: (e) => submitAsk(key, { project: state.askProject }, e.target) }, "Ask")),
+          askInput(key, canFix ? "A question about the project, or a change to make" : "What do you want to know about the project?"),
+          h(
+            "div",
+            { class: "controls" },
+            h("button", { class: "btn", onclick: (e) => submitAsk(key, { project: state.askProject }, e.target) }, "Ask"),
+            canFix
+              ? h("button", { class: "btn", title: `Change the code on a new branch from ${selected.base} and open a pull request`, onclick: (e) => submitAsk(key, { project: state.askProject }, e.target, "fix") }, "Fix → PR")
+              : null,
+          ),
+          h(
+            "p",
+            { class: "muted small" },
+            canFix
+              ? `Ask: read-only answer. Fix → PR: the agent edits a fresh branch from ${selected.base}; the pilot runs the tests, pushes it and opens a pull request. Nothing is merged.`
+              : "Ask: read-only answer. Fix jobs need pr = { enabled = true } on the project in pilot.toml.",
+          ),
         )
       : h("p", { class: "muted" }, "No project has an agent. Set agent = \"claude\" (or codex, agy) on a project in pilot.toml.");
     const rows = d.jobs.map((j) =>
@@ -391,9 +418,16 @@ async function renderJobs() {
         {},
         h("td", {}, h("a", { href: `#/job/${j.id}` }, `#${j.id}`)),
         h("td", {}, jobStatus(j.status)),
+        h("td", {}, j.kind),
         h("td", {}, j.project.name),
         h("td", {}, j.agent),
-        h("td", {}, clipText(j.question, 80), j.chat_name ? h("div", { class: "muted small" }, "chat: " + j.chat_name) : null),
+        h(
+          "td",
+          {},
+          clipText(j.question, 80),
+          j.chat_name ? h("div", { class: "muted small" }, "chat: " + j.chat_name) : null,
+          j.pr_url ? h("div", { class: "small" }, h("a", { href: j.pr_url, target: "_blank", rel: "noopener noreferrer" }, "pull request")) : null,
+        ),
         h("td", { class: "muted small" }, fmtTime(j.created_at)),
         h("td", { class: "num" }, duration(j)),
       ),
@@ -403,11 +437,11 @@ async function renderJobs() {
         "div",
         { class: "page" },
         h("h2", {}, "Jobs"),
-        h("p", { class: "muted" }, "Coding agents answering questions about your projects, read-only in a throwaway copy of the code."),
+        h("p", { class: "muted" }, "Coding agents working on your projects in throwaway copies of the code: questions answered read-only, fixes delivered as pull requests."),
         form,
         h("h3", {}, "Recent"),
         rows.length
-          ? h("table", { class: "grid" }, h("tr", {}, ["", "Status", "Project", "Agent", "Question", "Created", "Time"].map((t) => h("th", {}, t))), rows)
+          ? h("table", { class: "grid" }, h("tr", {}, ["", "Status", "Kind", "Project", "Agent", "Request", "Created", "Time"].map((t) => h("th", {}, t))), rows)
           : h("p", { class: "muted" }, "No jobs yet."),
       ),
     );
@@ -425,9 +459,14 @@ async function renderJob(id) {
     const cancel = active
       ? h("button", { class: "btn", onclick: async (e) => { e.target.disabled = true; await api("/api/job/cancel", { id: j.id }); renderJob(id); } }, "Cancel")
       : null;
+    const fix = j.kind === "fix";
+    const TESTS = { passed: "passed", failed: "failed (the PR is a draft)", none: "no test command" };
+    const pr = j.pr_url
+      ? h("p", { class: "pr-link" }, "Pull request: ", h("a", { href: j.pr_url, target: "_blank", rel: "noopener noreferrer" }, j.pr_url), h("span", { class: "muted small" }, " · review it on GitHub; the pilot never merges."))
+      : null;
     const answer = j.reply
       ? [
-          h("h3", {}, "Answer"),
+          h("h3", {}, fix ? "What the agent did" : "Answer"),
           h("p", { class: "summary answer" }, j.reply),
           j.draft_id && j.chat_jid
             ? h("p", { class: "small" }, "Saved as a draft for ", h("a", { href: `#/chat/${encodeURIComponent(j.chat_jid)}` }, j.chat_name || j.chat_jid), " (not sent).")
@@ -435,7 +474,7 @@ async function renderJob(id) {
           j.notes ? [h("h3", {}, "Notes for you"), h("p", { class: "summary muted" }, j.notes)] : null,
         ]
       : null;
-    const followUp = !active
+    const followUp = !active && !fix
       ? h(
           "div",
           { class: "keep-focus" },
@@ -449,19 +488,23 @@ async function renderJob(id) {
       h(
         "div",
         { class: "page" },
-        h("div", { class: "digest-head" }, h("h2", {}, `Job #${j.id}`), jobStatus(j.status), cancel),
+        h("div", { class: "digest-head" }, h("h2", {}, `${fix ? "Fix" : "Question"} job #${j.id}`), jobStatus(j.status), cancel),
         kv([
           ["Project", j.project.name],
           ["Agent", j.agent],
+          j.branch ? ["Branch", j.branch] : null,
+          j.test_status ? ["Tests", TESTS[j.test_status] || j.test_status] : null,
           ["Asked by", j.requested_by.replace(/^whatsapp:/, "WhatsApp ")],
           j.chat_jid ? ["Chat", j.chat_name || j.chat_jid] : null,
           j.parent_id ? ["Follows", `#${j.parent_id}`] : null,
           ["Created", fmtTime(j.created_at)],
           ["Time", duration(j) || "—"],
         ]),
-        h("h3", {}, "Question"),
+        h("h3", {}, fix ? "Task" : "Question"),
         h("p", { class: "summary" }, j.question),
+        pr,
         answer,
+        fix && j.status === "done" && !j.pr_url ? h("p", { class: "muted" }, "The agent changed no files, so there is no pull request.") : null,
         j.error ? h("div", { class: "error-box" }, j.error) : null,
         followUp,
         h("h3", {}, "Progress"),

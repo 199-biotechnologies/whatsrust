@@ -9,6 +9,7 @@ mod assist;
 mod commands;
 mod config;
 mod db;
+mod fix;
 mod http;
 mod ingest;
 mod jobs;
