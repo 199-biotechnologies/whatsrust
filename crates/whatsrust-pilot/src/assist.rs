@@ -91,8 +91,11 @@ pub(crate) fn transcript(msgs: &[Message], names: &HashMap<String, String>) -> S
                 .or_else(|| names.get(&m.sender_jid).cloned())
                 .unwrap_or_else(|| short_jid(&m.sender_jid))
         };
-        let text = m.text.as_deref().unwrap_or(&m.kind);
-        out.push_str(&format!("[{}] {}: {}\n", format_ts(m.timestamp), sanitize(&who), sanitize(text)));
+        let text = match (&m.text, &m.transcript) {
+            (None, None) => m.kind.clone(),
+            _ => m.prompt_text(),
+        };
+        out.push_str(&format!("[{}] {}: {}\n", format_ts(m.timestamp), sanitize(&who), sanitize(&text)));
     }
     out.push_str("TRANSCRIPT>>>\n");
     out
@@ -320,6 +323,7 @@ mod tests {
                 kind: "text".into(),
                 text: Some(format!("msg {id}")),
                 media_path: None,
+                transcript: None,
                 timestamp: ts,
             },
             Source::Live,

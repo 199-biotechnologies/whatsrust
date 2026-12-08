@@ -842,6 +842,7 @@ impl WhatsAppBridge {
         let st = store.clone();
         let gc = group_cache.clone();
         let transcription_queue = Arc::new(crate::transcribe::TranscriptionQueue::new());
+        crate::transcribe::spawn_auto_transcriber(transcription_queue.clone(), store.clone(), event_tx.clone());
         tokio::spawn(async move {
             if let Err(e) =
                 run_bridge(config, inbound_tx, state_tx, qr_tx, cancel_clone, ch, rr, mc, met, sp, sub_pres, on, et, st, gc).await
@@ -1215,7 +1216,6 @@ impl WhatsAppBridge {
     pub fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<Arc<crate::bridge_events::BridgeEvent>> {
         self.event_tx.subscribe()
     }
-
     /// Get a reference to the event bus sender (for internal use by API server).
     #[allow(dead_code)] // Public API for library consumers
     pub fn event_sender(&self) -> &tokio::sync::broadcast::Sender<Arc<crate::bridge_events::BridgeEvent>> {

@@ -394,6 +394,17 @@ impl Web {
                     Err(e) => Response::error(502, format!("{e:#}")),
                 }
             }
+            ("POST", "/api/message/transcribe") => {
+                // Queued in the daemon; the transcript comes back over SSE and the chat re-renders.
+                let body = json_body(req)?;
+                let id =
+                    body.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).context("missing message id")?;
+                let client = DaemonClient::new(&cfg.pilot.whatsrust_url, cfg.whatsrust_token())?;
+                match client.post_json("/api/transcribe", &json!({ "message_id": id, "async": true })) {
+                    Ok(_) => Response::ok(json!({ "ok": true })),
+                    Err(e) => Response::error(502, format!("{e:#}")),
+                }
+            }
             ("POST", "/api/draft/discard") => {
                 let body = json_body(req)?;
                 let id = body.get("id").and_then(Value::as_i64).context("missing draft id")?;
@@ -650,6 +661,7 @@ pub fn chat_json(db: &mut Db, cfg: &Config, jid: &str, before: Option<i64>, limi
                 "sender_jid": m.sender_jid,
                 "kind": m.kind,
                 "text": if revoked { None } else { m.text },
+                "transcript": if revoked { None } else { m.transcript },
                 "ts": m.timestamp,
                 "edited": edited,
                 "revoked": revoked,
@@ -741,6 +753,7 @@ pub fn send_draft(db: &mut Db, cfg: &Config, body: &Value) -> Result<Response> {
             kind: "text".into(),
             text: Some(text.to_string()),
             media_path: None,
+            transcript: None,
             timestamp: now_secs(),
         },
         Source::Pilot,
@@ -1051,6 +1064,7 @@ workdir = "."
                     kind: "text".into(),
                     text: Some("oi".into()),
                     media_path: None,
+                    transcript: None,
                     timestamp: ts,
                 },
                 Source::Live,
@@ -1069,6 +1083,7 @@ workdir = "."
                 kind: "text".into(),
                 text: None,
                 media_path: None,
+                transcript: None,
                 timestamp: now,
             },
             Source::Live,

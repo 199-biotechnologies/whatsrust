@@ -136,13 +136,19 @@ impl Triage {
         let prev = self.db.latest_summary(&chat.chat_jid)?;
         let after = prev.as_ref().map_or(i64::MIN, |s| s.last_message_ts);
         let (new_msgs, new_total) = self.db.messages_after(&chat.chat_jid, after, ctx)?;
-        if new_total == 0 && !force {
+        // An audio the last summary saw without its transcript: summarize again from scratch.
+        let late_transcript = match &prev {
+            Some(p) => self.db.transcribed_since(&chat.chat_jid, p.created_at, p.last_message_ts)?,
+            None => false,
+        };
+        if new_total == 0 && !force && !late_transcript {
             return self.skip(&chat, "nothing new");
         }
         let full = match &prev {
             None => true,
             Some(p) => {
-                (force && new_total == 0)
+                late_transcript
+                    || (force && new_total == 0)
                     || p.since_full + new_total >= cfg.triage.full_resummary_every
                     || new_total as usize > ctx
             }
@@ -425,11 +431,8 @@ BRIEF>>>
                 .or_else(|| names.get(&m.sender_jid).cloned())
                 .unwrap_or_else(|| short_jid(&m.sender_jid))
         };
-        let text = m.text.as_deref().unwrap_or(match m.kind.as_str() {
-            "text" => "",
-            other => other,
-        });
-        out.push_str(&format!("[{}] {}: {}\n", format_ts(m.timestamp), sanitize(&who), sanitize(text)));
+        let text = m.prompt_text();
+        out.push_str(&format!("[{}] {}: {}\n", format_ts(m.timestamp), sanitize(&who), sanitize(&text)));
     }
     out.push_str("TRANSCRIPT>>>\n");
     out
@@ -682,6 +685,7 @@ automation = 0
                 kind: "text".into(),
                 text: Some(text.into()),
                 media_path: None,
+                transcript: None,
                 timestamp: ts,
             },
             Source::Live,
@@ -696,6 +700,24 @@ automation = 0
             "intent": "needs_reply",
             "project": project.map(|(id, c)| json!({"id": id, "confidence": c})),
         })
+    }
+
+    #[test]
+    fn late_transcript_triggers_a_full_resummary() {
+        let (mut t, seen) = setup(reply(Some(("shop", 0.9))));
+        let jid = "5511@s.whatsapp.net";
+        add(&mut t, "A", jid, 100, "vou ver as datas");
+        add(&mut t, "V", jid, 200, "[voice 12s]");
+        t.triage_chat(jid, false).unwrap();
+        assert!(seen.lock().unwrap()[0].contains("Ana: [voice 12s]\n"));
+        assert_eq!(t.triage_chat(jid, false).unwrap(), Outcome::Skipped("nothing new".into()));
+
+        assert!(t.db.apply_transcript("V", "As provas são dia 15.").unwrap().is_some());
+        assert!(t.db.apply_transcript("V", "As provas são dia 15.").unwrap().is_none(), "same text is no change");
+        let Outcome::Triaged { full, messages, .. } = t.triage_chat(jid, false).unwrap() else { panic!() };
+        assert!(full);
+        assert_eq!(messages, 2);
+        assert!(seen.lock().unwrap()[1].contains("Ana: [voice 12s] (transcript: As provas são dia 15.)"));
     }
 
     #[test]

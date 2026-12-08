@@ -739,6 +739,7 @@ kind = "claude"
                 kind: "text".into(),
                 text: Some(format!("msg {id}")),
                 media_path: None,
+                transcript: None,
                 timestamp: ts,
             },
             crate::db::Source::Live,

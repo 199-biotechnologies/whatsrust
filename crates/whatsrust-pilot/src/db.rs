@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS messages (
@@ -140,6 +140,12 @@ ALTER TABLE jobs ADD COLUMN pr_url TEXT;
 ALTER TABLE jobs ADD COLUMN test_status TEXT;   -- passed | failed | none
 ";
 
+const SCHEMA_V7: &str = "
+-- Whisper transcripts of audio messages, from the daemon.
+ALTER TABLE messages ADD COLUMN transcript TEXT;
+ALTER TABLE messages ADD COLUMN transcribed_at INTEGER;   -- wall clock when the transcript arrived
+";
+
 const SCHEMA_V3: &str = "
 ALTER TABLE chats ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0;  -- newest message ts the owner viewed in the UI
 -- Chats that existed before the UI start as read.
@@ -197,6 +203,22 @@ pub struct Message {
     pub text: Option<String>,
     pub media_path: Option<String>,
     pub timestamp: i64,
+    /// Whisper transcript of an audio message, from the daemon.
+    pub transcript: Option<String>,
+}
+
+impl Message {
+    /// The message as the LLM sees it: the text (or the kind) plus the transcript of audio.
+    pub fn prompt_text(&self) -> String {
+        let base = self.text.as_deref().unwrap_or(match self.kind.as_str() {
+            "text" => "",
+            other => other,
+        });
+        match self.transcript.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            Some(t) => format!("{base} (transcript: {t})"),
+            None => base.to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,6 +298,9 @@ impl Db {
         if version < 6 {
             conn.execute_batch(&format!("BEGIN; {SCHEMA_V6} PRAGMA user_version = 6; COMMIT;"))?;
         }
+        if version < 7 {
+            conn.execute_batch(&format!("BEGIN; {SCHEMA_V7} PRAGMA user_version = 7; COMMIT;"))?;
+        }
         // Only when something changed: writing user_version is a commit that bumps every other
         // connection's `data_version`, which the web UI reads as "the database changed".
         if version != SCHEMA_VERSION {
@@ -304,8 +329,8 @@ impl Db {
         } else {
             tx.execute(
                 "INSERT INTO messages (message_id, chat_jid, sender_jid, sender_name, from_me, kind, text,
-                                       media_path, timestamp, source, received_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                       media_path, timestamp, source, received_at, transcript, transcribed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, CASE WHEN ?12 IS NULL THEN NULL ELSE ?11 END)",
                 params![
                     m.message_id,
                     m.chat_jid,
@@ -318,12 +343,48 @@ impl Db {
                     m.timestamp,
                     source.as_str(),
                     now_secs(),
+                    m.transcript,
                 ],
             )?;
             touch_chat(&tx, &m.chat_jid, None, m.timestamp, Some(&m.message_id))?;
         }
         tx.commit()?;
         Ok(!exists)
+    }
+
+    /// Store the transcript of an audio message. Returns the message's chat and timestamp
+    /// when the transcript is new or changed, `None` when the message is unknown or already
+    /// has it.
+    pub fn apply_transcript(&mut self, message_id: &str, transcript: &str) -> Result<Option<(String, i64)>> {
+        let transcript = transcript.trim();
+        if transcript.is_empty() {
+            return Ok(None);
+        }
+        let changed = self.conn.execute(
+            "UPDATE messages SET transcript = ?2, transcribed_at = ?3
+             WHERE message_id = ?1 AND transcript IS NOT ?2",
+            params![message_id, transcript, now_secs()],
+        )? > 0;
+        if !changed {
+            return Ok(None);
+        }
+        Ok(self
+            .conn
+            .query_row("SELECT chat_jid, timestamp FROM messages WHERE message_id = ?1", params![message_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?)
+    }
+
+    /// Whether a transcript arrived after `since` (wall clock) for a message of the chat at or
+    /// before `up_to_ts`, i.e. one an earlier summary saw without its transcript.
+    pub fn transcribed_since(&self, chat_jid: &str, since: i64, up_to_ts: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages
+                           WHERE chat_jid = ?1 AND transcribed_at >= ?2 AND timestamp <= ?3)",
+            params![chat_jid, since, up_to_ts],
+            |r| r.get(0),
+        )?)
     }
 
     /// Apply an edit to a stored message. Returns `false` if the target is unknown.
@@ -357,7 +418,7 @@ impl Db {
             .conn
             .query_row(
                 "SELECT message_id, chat_jid, sender_jid, sender_name, from_me, kind, text, media_path,
-                        timestamp, edited, revoked
+                        timestamp, edited, revoked, transcript
                  FROM messages WHERE message_id = ?1",
                 params![message_id],
                 |r| {
@@ -371,6 +432,7 @@ impl Db {
                             kind: r.get(5)?,
                             text: r.get(6)?,
                             media_path: r.get(7)?,
+                            transcript: r.get("transcript")?,
                             timestamp: r.get(8)?,
                         },
                         r.get(9)?,
@@ -386,7 +448,7 @@ impl Db {
         let mut stmt = self.conn.prepare(
             "SELECT * FROM (
                  SELECT message_id, chat_jid, sender_jid, sender_name, from_me, kind, text, media_path,
-                        timestamp, edited, revoked, rowid
+                        timestamp, edited, revoked, rowid, transcript
                  FROM messages WHERE chat_jid = ?1
                  ORDER BY timestamp DESC, rowid DESC LIMIT ?2
              ) ORDER BY timestamp ASC, rowid ASC",
@@ -402,6 +464,7 @@ impl Db {
                     kind: r.get(5)?,
                     text: r.get(6)?,
                     media_path: r.get(7)?,
+                    transcript: r.get("transcript")?,
                     timestamp: r.get(8)?,
                 },
                 r.get(9)?,
@@ -535,7 +598,8 @@ impl Db {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT * FROM (
                  SELECT message_id, chat_jid, sender_jid, sender_name, from_me, kind,
-                        CASE WHEN revoked = 1 THEN '[deleted]' ELSE text END, media_path, timestamp, rowid
+                        CASE WHEN revoked = 1 THEN '[deleted]' ELSE text END, media_path, timestamp, rowid,
+                        CASE WHEN revoked = 1 THEN NULL ELSE transcript END AS transcript
                  FROM messages WHERE chat_jid = ?1 AND timestamp > ?2 AND {NOT_CONVERSATION}
                  ORDER BY timestamp DESC, rowid DESC LIMIT ?3
              ) ORDER BY timestamp ASC, rowid ASC"
@@ -647,7 +711,7 @@ impl Db {
         let mut stmt = self.conn.prepare(
             "SELECT * FROM (
                  SELECT message_id, chat_jid, sender_jid, sender_name, from_me, kind, text, media_path,
-                        timestamp, edited, revoked, rowid
+                        timestamp, edited, revoked, rowid, transcript
                  FROM messages WHERE chat_jid = ?1 AND timestamp < ?2
                  ORDER BY timestamp DESC, rowid DESC LIMIT ?3
              ) ORDER BY timestamp ASC, rowid ASC",
@@ -1338,6 +1402,7 @@ fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         kind: r.get(5)?,
         text: r.get(6)?,
         media_path: r.get(7)?,
+        transcript: r.get("transcript")?,
         timestamp: r.get(8)?,
     })
 }
@@ -1403,6 +1468,7 @@ mod tests {
             kind: "text".into(),
             text: Some(format!("hello {id}")),
             media_path: None,
+            transcript: None,
             timestamp: ts,
         }
     }

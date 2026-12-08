@@ -1273,6 +1273,11 @@ fn format_sse_event(event: &crate::bridge_events::BridgeEvent) -> Option<String>
             let event_id = format!("label:{}", lbl.label_id);
             Some(format_sse_frame("label_update", Some(&event_id), &data))
         }
+        crate::bridge_events::BridgeEvent::Transcription(t) => {
+            let data = serde_json::to_string(t).ok()?;
+            let event_id = format!("transcription:{}", t.message_id);
+            Some(format_sse_frame("transcription", Some(&event_id), &data))
+        }
         crate::bridge_events::BridgeEvent::Heartbeat => {
             Some(format_sse_frame("heartbeat", None, "{}"))
         }
@@ -1688,6 +1693,34 @@ async fn handle_transcribe(bridge: &WhatsAppBridge, body: &[u8]) -> Vec<u8> {
     };
 
     let queue = bridge.transcription_queue();
+
+    // A stored message: keep the transcript with it and tell SSE clients.
+    let stored_chat = match &req.message_id {
+        Some(mid) if req.path.is_none() => bridge.store().inbound_chat_jid(mid).await.ok().flatten(),
+        _ => None,
+    };
+    if let (Some(chat_jid), Some(mid)) = (stored_chat, req.message_id.clone()) {
+        let (queue, store, event_tx) = (queue.clone(), bridge.store().clone(), bridge.event_sender().clone());
+        // Spawned so the transcript is still saved if this request stops waiting.
+        let job = tokio::spawn(async move {
+            let res =
+                crate::transcribe::transcribe_message(&queue, &store, &event_tx, &chat_jid, &mid, audio_path, options)
+                    .await;
+            if let Err(e) = &res {
+                tracing::warn!(message_id = %mid, error = %format!("{e:#}"), "transcription failed");
+            }
+            res
+        });
+        if req.is_async {
+            return json_ok(json!({ "status": "queued", "message": "job enqueued for transcription" }));
+        }
+        return match tokio::time::timeout(Duration::from_secs(120), job).await {
+            Ok(Ok(Ok(res))) => json_ok(serde_json::to_value(res).unwrap()),
+            Ok(Ok(Err(e))) => json_err(500, &format!("{e:#}")),
+            Ok(Err(e)) => json_err(500, &format!("transcription task failed: {e}")),
+            Err(_) => json_err(504, "transcription still queued after 120s; it will be saved when done"),
+        };
+    }
 
     if req.is_async {
         match queue.enqueue(audio_path, options).await {

@@ -29,6 +29,8 @@ pub enum BridgeEvent {
     OutboundStatus(OutboundStatusEvent),
     /// WhatsApp or local label/tag definition or chat association changed.
     LabelUpdate(LabelUpdateEvent),
+    /// An audio message was transcribed with Whisper.
+    Transcription(TranscriptionEvent),
     /// Periodic heartbeat for keepalive (SSE clients).
     Heartbeat,
 }
@@ -40,6 +42,14 @@ pub struct LabelUpdateEvent {
     pub chat_jid: Option<String>,
     pub labeled: Option<bool>,
     pub label: Option<LabelRow>,
+}
+
+/// Event emitted when an audio message has been transcribed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TranscriptionEvent {
+    pub chat_jid: String,
+    pub message_id: String,
+    pub text: String,
 }
 
 /// Status update for an outbound job.

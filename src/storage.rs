@@ -200,6 +200,7 @@ CREATE TABLE IF NOT EXISTS inbound_messages (
     content_kind TEXT NOT NULL,
     body_text TEXT,
     media_path TEXT,
+    transcript TEXT,
     timestamp INTEGER NOT NULL,
     created_at INTEGER NOT NULL
 );
@@ -231,7 +232,7 @@ CREATE INDEX IF NOT EXISTS idx_inbound_msg_id ON inbound_messages(message_id);
 CREATE INDEX IF NOT EXISTS idx_chat_labels_jid ON chat_labels(chat_jid);
 ";
 
-const CURRENT_SCHEMA_VERSION: i64 = 10;
+const CURRENT_SCHEMA_VERSION: i64 = 11;
 
 #[cfg(unix)]
 fn secure_backup_permissions(path: &Path) -> Result<()> {
@@ -273,6 +274,9 @@ pub struct InboundRow {
     pub timestamp: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media_path: Option<String>,
+    /// Whisper transcript of an audio message, once transcribed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<String>,
 }
 
 /// A WhatsApp or locally defined chat label/tag.
@@ -612,7 +616,7 @@ impl Store {
         let before = before_ts.unwrap_or(i64::MAX);
         self.run(move |c| {
             let mut sql = String::from(
-                "SELECT id, chat_jid, sender_jid, message_id, content_kind, body_text, timestamp, media_path
+                "SELECT id, chat_jid, sender_jid, message_id, content_kind, body_text, timestamp, media_path, transcript
                  FROM inbound_messages WHERE timestamp < ?1"
             );
             let mut params_vec: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(before)];
@@ -621,7 +625,8 @@ impl Store {
                 params_vec.push(Box::new(jid.clone()));
             }
             if let Some(ref search) = q {
-                sql.push_str(&format!(" AND body_text LIKE ?{} ESCAPE '\\'", params_vec.len() + 1));
+                let n = params_vec.len() + 1;
+                sql.push_str(&format!(" AND (body_text LIKE ?{n} ESCAPE '\\' OR transcript LIKE ?{n} ESCAPE '\\')"));
                 params_vec.push(Box::new(search.clone()));
             }
             sql.push_str(&format!(" ORDER BY timestamp DESC LIMIT ?{}", params_vec.len() + 1));
@@ -639,9 +644,42 @@ impl Store {
                     body_text: row.get(5)?,
                     timestamp: row.get(6)?,
                     media_path: row.get(7)?,
+                    transcript: row.get(8)?,
                 })
             }).map_err(db_err)?;
             rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db_err)
+        })
+        .await
+    }
+
+    /// Store the Whisper transcript of an inbound audio message. Returns `false` if the
+    /// message is not in the history table.
+    pub async fn set_inbound_transcript(&self, message_id: &str, transcript: &str) -> Result<bool> {
+        let mid = message_id.to_owned();
+        let text = transcript.to_owned();
+        self.run(move |c| {
+            let n = c
+                .execute(
+                    "UPDATE inbound_messages SET transcript = ?2 WHERE message_id = ?1",
+                    params![mid, text],
+                )
+                .map_err(db_err)?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    /// Chat JID of a message in the history table, if it is there.
+    pub async fn inbound_chat_jid(&self, message_id: &str) -> Result<Option<String>> {
+        let mid = message_id.to_owned();
+        self.run(move |c| {
+            c.query_row(
+                "SELECT chat_jid FROM inbound_messages WHERE message_id = ?1",
+                params![mid],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)
         })
         .await
     }
@@ -1159,6 +1197,18 @@ fn run_schema_migrations(conn: &Connection, from_version: i64) -> Result<()> {
                  DROP TABLE IF EXISTS chat_triage;"
             )
             .map_err(db_err)?;
+        }
+
+        if from_version < 11 {
+            // v11: Whisper transcripts of inbound audio.
+            let col_exists: bool = conn
+                .prepare("SELECT COUNT(*) FROM pragma_table_info('inbound_messages') WHERE name='transcript'")
+                .and_then(|mut s| s.query_row([], |r| r.get::<_, i64>(0)))
+                .unwrap_or(0) > 0;
+            if !col_exists {
+                conn.execute_batch("ALTER TABLE inbound_messages ADD COLUMN transcript TEXT;")
+                    .map_err(db_err)?;
+            }
         }
 
         conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
@@ -2219,6 +2269,27 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         std::env::temp_dir().join(format!("whatsrust-{name}-{ts}"))
+    }
+
+    #[tokio::test]
+    async fn test_inbound_transcript_is_stored_and_searchable() {
+        let root = unique_test_dir("transcript");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::new(&root.join("whatsapp.db")).unwrap();
+        store
+            .insert_inbound("c@s.whatsapp.net", "c@s.whatsapp.net", "V1", "audio", Some("[voice 12s]"), 100, Some("d/V1.ogg"))
+            .await
+            .unwrap();
+
+        assert_eq!(store.inbound_chat_jid("V1").await.unwrap().as_deref(), Some("c@s.whatsapp.net"));
+        assert!(store.set_inbound_transcript("V1", "as provas são dia 15").await.unwrap());
+        assert!(!store.set_inbound_transcript("missing", "x").await.unwrap());
+
+        let rows = store.search_inbound(None, Some("provas"), 10, None).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].transcript.as_deref(), Some("as provas são dia 15"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

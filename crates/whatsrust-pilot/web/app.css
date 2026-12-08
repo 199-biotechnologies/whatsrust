@@ -145,6 +145,12 @@ select, .btn {
 .sender { font-weight: 600; color: var(--accent); }
 .msg.me .sender { color: var(--muted); }
 .msg-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg-meta .time { cursor: copy; }
+.msg-action { margin-top: 4px; font-size: 12px; padding: 2px 8px; }
+.msg-transcript {
+  margin-top: 4px; padding-left: 8px; border-left: 2px solid var(--accent);
+  white-space: pre-wrap; overflow-wrap: anywhere; font-style: italic;
+}
 
 .side {
   width: 360px; flex: none; overflow: auto; padding: 4px 16px 16px;

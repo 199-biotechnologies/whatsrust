@@ -15,6 +15,8 @@ const state = {
   // Text being edited in the reply box survives live refreshes until sent or discarded.
   compose: { jid: null, text: "", dirty: false },
   collapsed: new Set(JSON.parse(localStorage.getItem("collapsed") || "[]")),
+  // Audio messages sent to the daemon for transcription, so the button stays busy across re-renders.
+  transcribing: new Set(),
 };
 
 // ---- helpers ---------------------------------------------------------------------------
@@ -259,10 +261,51 @@ function messageEl(m) {
   return h(
     "div",
     { class: "msg" + (m.from_me ? " me" : "") + (m.revoked ? " revoked" : "") },
-    h("div", { class: "msg-meta" }, h("span", { class: "sender" }, m.sender), h("span", { class: "time" }, fmtTime(m.ts))),
+    h(
+      "div",
+      { class: "msg-meta" },
+      h("span", { class: "sender" }, m.sender),
+      h("span", { class: "time", title: `Message ID: ${m.id} (click to copy)`, onclick: (e) => copyId(m.id, e.target) }, fmtTime(m.ts)),
+    ),
     h("div", { class: "msg-text" }, text || `[${m.kind}]`),
+    m.transcript && !m.revoked ? h("div", { class: "msg-transcript", title: "Transcript" }, m.transcript) : null,
+    m.kind === "audio" && !m.transcript && !m.revoked ? transcribeButton(m.id) : null,
     m.edited && !m.revoked ? h("div", { class: "muted small" }, "edited") : null,
   );
+}
+
+function transcribeButton(id) {
+  const busy = state.transcribing.has(id);
+  return h(
+    "button",
+    { class: "btn small msg-action", disabled: busy, onclick: (e) => transcribe(id, e.target) },
+    busy ? "Transcribing…" : "Transcribe",
+  );
+}
+
+async function transcribe(id, btn) {
+  state.transcribing.add(id);
+  btn.disabled = true;
+  btn.textContent = "Transcribing…";
+  try {
+    await api("/api/message/transcribe", { id });
+  } catch (e) {
+    state.transcribing.delete(id);
+    btn.disabled = false;
+    btn.textContent = "Transcribe";
+    alert(`Transcription failed: ${e.message}`);
+  }
+}
+
+async function copyId(id, el) {
+  try {
+    await navigator.clipboard.writeText(id);
+    const old = el.textContent;
+    el.textContent = "ID copied";
+    setTimeout(() => (el.textContent = old), 1200);
+  } catch {
+    prompt("Message ID", id);
+  }
 }
 
 function openItem(i) {

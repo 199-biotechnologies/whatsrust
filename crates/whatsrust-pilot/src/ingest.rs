@@ -65,6 +65,16 @@ struct HistoryRow {
     timestamp: i64,
     #[serde(default)]
     media_path: Option<String>,
+    /// Whisper transcript of an audio message, once the daemon has it.
+    #[serde(default)]
+    transcript: Option<String>,
+}
+
+/// The daemon's `transcription` SSE payload (`TranscriptionEvent`).
+#[derive(Debug, Deserialize)]
+struct TranscriptionEvent {
+    message_id: String,
+    text: String,
 }
 
 fn str_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -141,6 +151,7 @@ pub fn action_for_event(data: &str, cfg: &Config) -> Result<Action> {
         kind: kind.to_string(),
         text: if text.is_empty() { None } else { Some(text) },
         media_path: None,
+        transcript: None,
         timestamp: ev.timestamp,
     };
     Ok(Action::Store(msg, alias))
@@ -166,6 +177,7 @@ fn message_from_history(row: HistoryRow, cfg: &Config) -> Option<Message> {
             kind: row.content_kind,
             text: row.body_text.filter(|t| !t.is_empty()),
             media_path: row.media_path,
+            transcript: row.transcript.filter(|t| !t.trim().is_empty()),
             timestamp: row.timestamp,
         }),
     }
@@ -223,8 +235,23 @@ impl Ingest {
         if new {
             debug!(chat = %m.chat_jid, kind = %m.kind, from_me = m.from_me, ?source, "message stored");
             self.notify_chat(&m.chat_jid, m.timestamp, cfg);
+        } else if let Some(t) = &m.transcript {
+            // Backfill brought the transcript of an audio stored earlier without it.
+            self.apply_transcript(&m.message_id, t, cfg)?;
         }
         Ok(new)
+    }
+
+    /// Store an audio message's transcript; if it changed, triage the chat again.
+    fn apply_transcript(&mut self, message_id: &str, text: &str, cfg: &Config) -> Result<bool> {
+        match self.db.apply_transcript(message_id, text)? {
+            Some((chat, ts)) => {
+                debug!(chat = %chat, message_id, "transcript stored");
+                self.notify_chat(&chat, ts, cfg);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     fn notify_chat(&self, chat_jid: &str, ts: i64, cfg: &Config) {
@@ -245,10 +272,15 @@ impl Ingest {
 
     /// Apply one SSE event. Returns `true` if it changed the store.
     pub fn handle_event(&mut self, ev: &SseEvent) -> Result<bool> {
+        let cfg = self.cfg.current();
+        if ev.event == "transcription" {
+            let t: TranscriptionEvent =
+                serde_json::from_str(&ev.data).context("unexpected transcription event shape")?;
+            return self.apply_transcript(&t.message_id, &t.text, &cfg);
+        }
         if ev.event != "inbound" {
             return Ok(false);
         }
-        let cfg = self.cfg.current();
         match action_for_event(&ev.data, &cfg)? {
             Action::Store(mut m, alias) => {
                 if let Some((lid, phone)) = alias {
@@ -477,11 +509,36 @@ mod tests {
             body_text: Some("x".into()),
             timestamp: 1,
             media_path: None,
+            transcript: None,
         };
         assert!(message_from_history(row("reaction"), &c).is_none());
         assert!(message_from_history(row("edit"), &c).is_none());
         let m = message_from_history(row("text"), &c).unwrap();
         assert!(m.from_me);
+    }
+
+    #[test]
+    fn transcription_event_stores_transcript_and_notifies_triage() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut ingest =
+            Ingest::new(ConfigHandle::fixed(cfg()), Db::open_in_memory().unwrap()).unwrap().with_notify(tx);
+        let mut voice =
+            event(r#"{"type":"audio","mime":"audio/ogg","seconds":12,"is_voice":true}"#, "1@s.whatsapp.net", false);
+        voice = voice.replace(&format!("\"timestamp\":{}", 1_700_000_000), &format!("\"timestamp\":{}", now_secs()));
+        assert!(ingest.handle_event(&SseEvent { event: "inbound".into(), id: None, data: voice }).unwrap());
+        while rx.try_recv().is_ok() {}
+
+        let tr = SseEvent {
+            event: "transcription".into(),
+            id: None,
+            data: r#"{"chat_jid":"1@s.whatsapp.net","message_id":"M1","text":" oi, tudo certo "}"#.into(),
+        };
+        assert!(ingest.handle_event(&tr).unwrap());
+        let (m, _, _) = ingest.db().message("M1").unwrap().unwrap();
+        assert_eq!(m.transcript.as_deref(), Some("oi, tudo certo"));
+        assert_eq!(m.text.as_deref(), Some("[voice 12s]"));
+        assert!(rx.try_recv().is_ok(), "triage is told to look at the chat again");
+        assert!(!ingest.handle_event(&tr).unwrap(), "a repeat changes nothing");
     }
 
     #[test]
@@ -518,6 +575,7 @@ mod tests {
             kind: "text".into(),
             text: Some("earlier".into()),
             media_path: None,
+            transcript: None,
             timestamp: now - 60,
         };
         ingest.db.insert_message(&old, Source::Backfill).unwrap();
@@ -547,6 +605,7 @@ mod tests {
             body_text: Some("x".into()),
             timestamp: now - 30,
             media_path: None,
+            transcript: None,
         };
         let c = cfg();
         let mut m = message_from_history(row, &c).unwrap();
