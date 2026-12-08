@@ -75,8 +75,25 @@ impl Outbox for DaemonClient {
 
 /// Send a pilot message (command reply, job result) to `jid`, the owner's self-chat, and
 /// record it as a bot message so it is neither a command nor conversation.
-pub fn send_bot_message(db: &mut Db, outbox: &dyn Outbox, jid: &str, text: &str) -> Result<()> {
-    let id = outbox.send_text(jid, text)?;
+/// Send `text` as the bot. A failed send is written to the audit log (kind `send_failed`)
+/// with `origin` and `extra`, then returned.
+pub fn send_bot_message(
+    db: &mut Db,
+    outbox: &dyn Outbox,
+    jid: &str,
+    text: &str,
+    origin: &str,
+    extra: serde_json::Value,
+) -> Result<()> {
+    let id = match outbox.send_text(jid, text) {
+        Ok(id) => id,
+        Err(e) => {
+            if let Err(a) = db.audit_send_failure(jid, origin, &format!("{e:#}"), text, extra) {
+                warn!(error = %format!("{a:#}"), "could not audit a failed send");
+            }
+            return Err(e);
+        }
+    };
     db.add_bot_message(&id, jid)?;
     db.insert_message(
         &Message {
@@ -144,7 +161,9 @@ impl Commands {
 
         let self_chat = cfg.self_chat();
         let db = self.triage.db_mut();
-        if let Err(e) = send_bot_message(db, self.outbox.as_ref(), &self_chat, &text) {
+        if let Err(e) =
+            send_bot_message(db, self.outbox.as_ref(), &self_chat, &text, "command", json!({ "command": cmd }))
+        {
             warn!(error = %format!("{e:#}"), "could not send the command reply");
         }
         db.finish_command(&m.message_id, status, Some(&body))?;
@@ -536,6 +555,32 @@ workdir = "."
             v.push((jid.into(), text.into()));
             Ok(format!("BOT{}", v.len()))
         }
+    }
+
+    struct Down;
+    impl Outbox for Down {
+        fn send_text(&self, _jid: &str, _text: &str) -> Result<String> {
+            anyhow::bail!("daemon said 400")
+        }
+    }
+
+    #[test]
+    fn failed_sends_are_audited() {
+        let mut db = Db::open_in_memory().unwrap();
+        let err = send_bot_message(&mut db, &Down, "1@s.whatsapp.net", "hello there", "job", json!({ "job": 4 }));
+        assert!(err.is_err());
+        let rows = db.audit_entries(Some("send_failed"), None, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        let d = &rows[0].detail;
+        assert_eq!(rows[0].chat_jid.as_deref(), Some("1@s.whatsapp.net"));
+        assert_eq!(
+            (d["origin"].as_str(), d["job"].as_i64(), d["preview"].as_str()),
+            (Some("job"), Some(4), Some("hello there"))
+        );
+        assert!(d["error"].as_str().unwrap().contains("400"));
+        assert_eq!(db.count_audit_since("send_failed", now_secs() - 60).unwrap(), 1);
+        assert_eq!(db.audit_kinds().unwrap(), vec![("send_failed".to_string(), 1)]);
+        assert!(db.audit_entries(Some("send_failed"), Some(rows[0].id), 10).unwrap().is_empty());
     }
 
     struct Fake;

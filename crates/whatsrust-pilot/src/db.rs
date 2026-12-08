@@ -87,7 +87,7 @@ CREATE TABLE IF NOT EXISTS bot_messages (
 CREATE TABLE IF NOT EXISTS audit (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
     ts        INTEGER NOT NULL,
-    kind      TEXT NOT NULL,                  -- send | command | draft
+    kind      TEXT NOT NULL,                  -- send | send_failed | command | agent
     chat_jid  TEXT,
     detail    TEXT NOT NULL                   -- JSON
 );
@@ -953,6 +953,62 @@ impl Db {
         Ok(())
     }
 
+    /// Record a WhatsApp message the pilot could not send. `origin` says what sent it
+    /// (`command`, `job`, `ui`) and `extra` carries its ids.
+    pub fn audit_send_failure(
+        &mut self,
+        chat_jid: &str,
+        origin: &str,
+        error: &str,
+        text: &str,
+        extra: serde_json::Value,
+    ) -> Result<()> {
+        let preview: String = text.chars().take(200).collect();
+        let mut detail = serde_json::json!({
+            "origin": origin, "error": error, "preview": preview, "chars": text.chars().count(),
+        });
+        if let (Some(d), serde_json::Value::Object(extra)) = (detail.as_object_mut(), extra) {
+            d.extend(extra);
+        }
+        self.audit("send_failed", Some(chat_jid), &detail)
+    }
+
+    /// Audit entries, newest first, optionally of one kind and older than `before` (an id).
+    pub fn audit_entries(&self, kind: Option<&str>, before: Option<i64>, limit: usize) -> Result<Vec<AuditRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, ts, kind, chat_jid, detail FROM audit
+             WHERE (?1 IS NULL OR kind = ?1) AND (?2 IS NULL OR id < ?2)
+             ORDER BY id DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![kind, before, limit as i64], |r| {
+            let detail: String = r.get(4)?;
+            Ok(AuditRow {
+                id: r.get(0)?,
+                ts: r.get(1)?,
+                kind: r.get(2)?,
+                chat_jid: r.get(3)?,
+                detail: serde_json::from_str(&detail).unwrap_or(serde_json::Value::String(detail)),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// How many entries each audit kind has.
+    pub fn audit_kinds(&self) -> Result<Vec<(String, i64)>> {
+        let mut stmt = self.conn.prepare("SELECT kind, COUNT(*) FROM audit GROUP BY kind ORDER BY kind")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Entries of `kind` recorded at or after `since` (unix seconds).
+    pub fn count_audit_since(&self, kind: &str, since: i64) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM audit WHERE kind = ?1 AND ts >= ?2",
+            params![kind, since],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Chats whose name contains `query` (case-insensitive) or whose JID contains it,
     /// most recently active first.
     pub fn find_chats(&self, query: &str, limit: usize) -> Result<Vec<ChatRow>> {
@@ -1156,6 +1212,15 @@ pub struct NewJob {
     pub notify_jid: Option<String>,
     pub question: String,
     pub parent_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditRow {
+    pub id: i64,
+    pub ts: i64,
+    pub kind: String,
+    pub chat_jid: Option<String>,
+    pub detail: serde_json::Value,
 }
 
 #[derive(Debug, Clone, PartialEq)]
