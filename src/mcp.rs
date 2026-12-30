@@ -162,6 +162,20 @@ fn tool_definitions() -> Vec<Value> {
                 "jid":{"type":"string","description":"Limit to specific chat (optional)"},
                 "limit":{"type":"integer"}
             },"required":["q"]})),
+        tool_def("whatsrust_download", "Get metadata and file path of stored inbound media for a message",
+            json!({"type":"object","properties":{
+                "message_id":{"type":"string","description":"Inbound message ID"}
+            },"required":["message_id"]})),
+        tool_def("whatsrust_chats", "List synced/stored chats ordered by last interaction, including unread counts",
+            json!({"type":"object","properties":{
+                "limit":{"type":"integer","description":"Max chats to return (default 50)"},
+                "unread":{"type":"boolean","description":"Only return chats with unread_count > 0"}
+            }})),
+        tool_def("whatsrust_contacts", "Search saved contacts by name, phone, LID, or JID",
+            json!({"type":"object","properties":{
+                "q":{"type":"string","description":"Optional search query (name, phone, LID, or JID)"},
+                "limit":{"type":"integer","description":"Max contacts to return (default 100)"}
+            }})),
         tool_def("whatsrust_typing", "Send typing indicator",
             json!({"type":"object","properties":{"jid":{"type":"string"}},"required":["jid"]})),
         tool_def("whatsrust_location", "Send a location pin",
@@ -257,11 +271,11 @@ fn call_tool(name: &str, args: &Value, port: u16) -> Value {
         "whatsrust_status" => http_get(port, "/api/status"),
         "whatsrust_groups" => http_get(port, "/api/groups"),
         "whatsrust_group_info" => {
-            let jid = args.get("jid").and_then(|v| v.as_str()).unwrap_or("");
+            let jid = crate::api::url_encode(args.get("jid").and_then(|v| v.as_str()).unwrap_or(""));
             http_get(port, &format!("/api/group-info?jid={jid}"))
         }
         "whatsrust_history" => {
-            let jid = args.get("jid").and_then(|v| v.as_str()).unwrap_or("");
+            let jid = crate::api::url_encode(args.get("jid").and_then(|v| v.as_str()).unwrap_or(""));
             let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(20);
             let before = args.get("before").and_then(|v| v.as_i64());
             let mut url = format!("/api/history?jid={jid}&limit={limit}");
@@ -269,11 +283,32 @@ fn call_tool(name: &str, args: &Value, port: u16) -> Value {
             http_get(port, &url)
         }
         "whatsrust_search" => {
-            let q = args.get("q").and_then(|v| v.as_str()).unwrap_or("");
+            let q = crate::api::url_encode(args.get("q").and_then(|v| v.as_str()).unwrap_or(""));
             let jid = args.get("jid").and_then(|v| v.as_str());
             let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(20);
             let mut url = format!("/api/search?q={q}&limit={limit}");
-            if let Some(j) = jid { url.push_str(&format!("&jid={j}")); }
+            if let Some(j) = jid { url.push_str(&format!("&jid={}", crate::api::url_encode(j))); }
+            http_get(port, &url)
+        }
+        "whatsrust_download" => {
+            let mid = crate::api::url_encode(args.get("message_id").and_then(|v| v.as_str()).unwrap_or(""));
+            http_get(port, &format!("/api/media?message_id={mid}"))
+        }
+        "whatsrust_chats" => {
+            let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(50);
+            let unread = args.get("unread").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mut url = format!("/api/chats?limit={limit}");
+            if unread {
+                url.push_str("&unread=true");
+            }
+            http_get(port, &url)
+        }
+        "whatsrust_contacts" => {
+            let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(100);
+            let mut url = format!("/api/contacts?limit={limit}");
+            if let Some(q) = args.get("q").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                url.push_str(&format!("&q={}", crate::api::url_encode(q)));
+            }
             http_get(port, &url)
         }
         "whatsrust_send" => http_post(port, "/api/send?sync=true", args),

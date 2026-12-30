@@ -26,7 +26,6 @@ fs2 = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 parking_lot = "0.12"
 png = "0.17"
-prost = "0.14"
 qrcode = "0.14"
 rand = "0.8"
 rusqlite = { version = "0.37", features = ["bundled", "backup"] }
@@ -38,16 +37,16 @@ tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# whatsapp-rust — 199-biotechnologies fork, rev-pinned
+# whatsapp-rust — oxidezap/whatsapp-rust v0.9.0, rev-pinned
 # We skip the default sqlite-storage feature to avoid Diesel/libsqlite3-sys conflicts.
 # Our own rusqlite backend (src/storage.rs) replaces it.
 # For local dev, .cargo/config.toml patches these to ../whatsapp-rust path deps.
-whatsapp-rust = { git = "https://github.com/199-biotechnologies/whatsapp-rust", rev = "9fb13a7bb1f91c3e32eccc517db2566068f15f33", default-features = false, features = ["tokio-runtime", "tokio-transport", "ureq-client", "moka-cache", "simd", "signal", "tokio-native"] }
-wacore = { git = "https://github.com/199-biotechnologies/whatsapp-rust", rev = "9fb13a7bb1f91c3e32eccc517db2566068f15f33" }
-wacore-binary = { git = "https://github.com/199-biotechnologies/whatsapp-rust", rev = "9fb13a7bb1f91c3e32eccc517db2566068f15f33" }
-waproto = { git = "https://github.com/199-biotechnologies/whatsapp-rust", rev = "9fb13a7bb1f91c3e32eccc517db2566068f15f33" }
-whatsapp-rust-tokio-transport = { git = "https://github.com/199-biotechnologies/whatsapp-rust", rev = "9fb13a7bb1f91c3e32eccc517db2566068f15f33" }
-whatsapp-rust-ureq-http-client = { git = "https://github.com/199-biotechnologies/whatsapp-rust", rev = "9fb13a7bb1f91c3e32eccc517db2566068f15f33" }
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "bb30ec41ce62a6c4844e658210d264a8c3734917", default-features = false, features = ["tokio-runtime", "tokio-transport", "ureq-client", "signal", "tokio-native", "tracing"] }
+wacore = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "bb30ec41ce62a6c4844e658210d264a8c3734917" }
+wacore-binary = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "bb30ec41ce62a6c4844e658210d264a8c3734917" }
+waproto = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "bb30ec41ce62a6c4844e658210d264a8c3734917" }
+whatsapp-rust-tokio-transport = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "bb30ec41ce62a6c4844e658210d264a8c3734917" }
+whatsapp-rust-ureq-http-client = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "bb30ec41ce62a6c4844e658210d264a8c3734917" }
 
 [profile.release]
 opt-level = "z"
