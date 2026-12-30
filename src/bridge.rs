@@ -681,8 +681,10 @@ pub struct BridgeConfig {
     pub pair_phone: Option<String>,
     /// Maximum reconnection delay (caps exponential backoff)
     pub max_reconnect_delay: Duration,
-    /// Skip history sync on connect (prevents "deaf client" bug with large offline queues)
+    /// Skip history sync on connect (default: false; set WHATSAPP_SKIP_HISTORY_SYNC=1 to disable)
     pub skip_history_sync: bool,
+    /// Maximum age in days for HistorySync messages to store (0 = store all, default: 14)
+    pub history_sync_days: u64,
     /// Automatically send read receipts for inbound messages after enqueue.
     pub auto_mark_read: bool,
     /// If non-empty, only process inbound messages from these phone numbers (digits only).
@@ -720,7 +722,8 @@ impl Default for BridgeConfig {
             db_path: PathBuf::from("whatsapp.db"),
             pair_phone: None,
             max_reconnect_delay: Duration::from_secs(60),
-            skip_history_sync: true,
+            skip_history_sync: false,
+            history_sync_days: 14,
             auto_mark_read: true,
             allowed_numbers: Vec::new(),
             min_send_interval_ms: 400,
@@ -974,6 +977,7 @@ impl WhatsAppBridge {
         for g in groups {
             let jid_str = g.id.to_string();
             let subj = g.subject.unwrap_or_default();
+            let _ = self.store.upsert_chat(&jid_str, Some(&subj), true, 0, None).await;
             result.push(GroupInfo {
                 jid: jid_str,
                 subject: subj,
@@ -2171,6 +2175,7 @@ async fn run_bot_session(
     let sub_pres_for_events = subscribed_presence.clone();
     let event_tx_for_events = event_tx.clone();
     let gc_for_events = group_cache.clone();
+    let history_sync_days = config.history_sync_days;
     // Track previous QR terminal height for in-place overwrite on refresh
     let prev_qr_lines = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
@@ -2201,7 +2206,7 @@ async fn run_bot_session(
             let etx = event_tx_for_events.clone();
             let gc = gc_for_events.clone();
             async move {
-                handle_event(&event, client, &ch, &itx, &stx, &qtx, &store, &sr, &srr, auto_mark_read, &allowed, &dedup, &bid, &dl_sem, &rr, &ptx, &pql, &met, &mc, &spres, &etx, &gc)
+                handle_event(&event, client, &ch, &itx, &stx, &qtx, &store, &sr, &srr, auto_mark_read, &allowed, &dedup, &bid, &dl_sem, &rr, &ptx, &pql, &met, &mc, &spres, &etx, &gc, history_sync_days)
                     .await;
             }
         });
@@ -2332,6 +2337,7 @@ async fn handle_event(
     subscribed_presence: &Arc<DashSet<String>>,
     event_tx: &tokio::sync::broadcast::Sender<Arc<crate::bridge_events::BridgeEvent>>,
     group_cache: &GroupCacheHandle,
+    history_sync_days: u64,
 ) {
     match event {
         Event::PairingQrCode(qr_ev) => {
@@ -2525,7 +2531,7 @@ async fn handle_event(
                         flags: ctx_meta.flags,
                     };
 
-                    // Persist to history table
+                    // Persist to history table + chats/contacts directory
                     let body_text = inbound.content.display_text();
                     let body_opt = if body_text.is_empty() { None } else { Some(body_text.as_str()) };
                     if let Err(e) = store.insert_inbound(
@@ -2533,6 +2539,37 @@ async fn handle_event(
                         inbound.content.kind(), body_opt, inbound.timestamp,
                     ).await {
                         debug!(error = %e, "failed to insert inbound history (may be duplicate)");
+                    }
+                    let chat_name_opt = if !inbound.is_group && !inbound.is_from_me && !inbound.push_name.is_empty() {
+                        Some(inbound.push_name.as_str())
+                    } else {
+                        None
+                    };
+                    let _ = store.upsert_chat(&inbound.jid, chat_name_opt, inbound.is_group, inbound.timestamp, body_opt).await;
+                    if !inbound.is_from_me {
+                        let lid_opt = if info.source.sender.server == "lid" {
+                            Some(info.source.sender.user.to_string())
+                        } else {
+                            None
+                        };
+                        let phone_opt = if inbound.sender.chars().all(|c| c.is_ascii_digit()) {
+                            Some(inbound.sender.as_str())
+                        } else {
+                            None
+                        };
+                        let contact_jid = if inbound.is_group {
+                            if let Some(phone) = phone_opt {
+                                format!("{phone}@s.whatsapp.net")
+                            } else {
+                                inbound.sender_raw.clone()
+                            }
+                        } else {
+                            inbound.jid.clone()
+                        };
+                        let name_opt = if !inbound.push_name.is_empty() { Some(inbound.push_name.as_str()) } else { None };
+                        if !contact_jid.is_empty() && !contact_jid.ends_with("@g.us") {
+                            let _ = store.upsert_contact(&contact_jid, lid_opt.as_deref(), phone_opt, name_opt).await;
+                        }
                     }
 
                     let inbound_arc = Arc::new(inbound.clone());
@@ -2860,7 +2897,40 @@ async fn handle_event(
         Event::ContactSyncRequested(_) => {
             debug!("contact sync requested by server");
         }
-        Event::ContactUpdate(_) => {}
+        Event::ContactUpdate(update) => {
+            let jid_str = update.jid.to_string();
+            let name = update
+                .action
+                .full_name
+                .clone()
+                .or_else(|| update.action.first_name.clone())
+                .unwrap_or_default();
+            let lid = update
+                .action
+                .lid_jid
+                .as_deref()
+                .and_then(|s| s.split('@').next())
+                .unwrap_or_default()
+                .to_string();
+            let phone = update
+                .action
+                .pn_jid
+                .as_deref()
+                .and_then(|s| s.split('@').next())
+                .unwrap_or_default()
+                .to_string();
+            let store_clone = store.clone();
+            tokio::spawn(async move {
+                let _ = store_clone
+                    .upsert_contact(
+                        &jid_str,
+                        if lid.is_empty() { None } else { Some(&lid) },
+                        if phone.is_empty() { None } else { Some(&phone) },
+                        if name.is_empty() { None } else { Some(&name) },
+                    )
+                    .await;
+            });
+        }
         Event::RetiredPushNameUpdate(_) => {}
         Event::SelfPushNameUpdated(update) => {
             debug!(old = %update.old_name, new = %update.new_name, "own push name updated");
@@ -2880,8 +2950,53 @@ async fn handle_event(
         Event::MarkChatAsReadUpdate(update) => {
             debug!(jid = %update.jid, "chat marked as read/unread");
         }
-        Event::HistorySync(_) => {
-            debug!("history sync received");
+        Event::HistorySync(sync) => {
+            let store = store.clone();
+            let days = history_sync_days;
+            let cutoff_ts: i64 = if days == 0 {
+                0
+            } else {
+                chrono::Utc::now().timestamp() - (days as i64) * 86_400
+            };
+            if let Some(sync) = sync.get().cloned() {
+                let conv_count = sync.conversations.len();
+                tokio::spawn(async move {
+                    let mut rows = Vec::new();
+                    let mut skipped_old = 0usize;
+                    for conv in &sync.conversations {
+                        let conv_name = conv.name.as_deref().or(conv.display_name.as_deref());
+                        let is_group = conv.id.ends_with("@g.us");
+                        let last_ts = conv.conversation_timestamp.unwrap_or(0) as i64;
+                        let _ = store.upsert_chat(&conv.id, conv_name, is_group, last_ts, None).await;
+                        if !is_group {
+                            if let Some(name) = conv_name {
+                                let _ = store.upsert_contact(&conv.id, None, None, Some(name)).await;
+                            }
+                        }
+                        let (mut conv_rows, skipped) = extract_conversation_rows(conv, cutoff_ts);
+                        rows.append(&mut conv_rows);
+                        skipped_old += skipped;
+                    }
+                    let total = rows.len();
+                    match store.insert_inbound_batch(rows).await {
+                        Ok(inserted) => {
+                            info!(
+                                conversations = conv_count,
+                                candidates = total,
+                                inserted,
+                                skipped_old,
+                                days,
+                                "history sync stored"
+                            );
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "failed to store history sync batch");
+                        }
+                    }
+                });
+            } else {
+                warn!("failed to decode LazyHistorySync payload");
+            }
         }
         Event::OfflineSyncPreview(_) => {
             debug!("offline sync preview received");
@@ -2907,6 +3022,104 @@ async fn handle_event(
 // ---------------------------------------------------------------------------
 // Inbound content extraction
 // ---------------------------------------------------------------------------
+
+/// Extract `(chat_jid, sender_jid, message_id, content_kind, body_text, timestamp)` rows
+/// from a `wa::Conversation` filtered by `cutoff_ts`.
+fn extract_conversation_rows(
+    conv: &wa::Conversation,
+    cutoff_ts: i64,
+) -> (Vec<(String, String, String, String, Option<String>, i64)>, usize) {
+    let mut rows = Vec::new();
+    let mut skipped_old = 0usize;
+    let chat_jid = conv.id.clone();
+    for hist_msg in &conv.messages {
+        let Some(info) = hist_msg.message.as_option() else {
+            continue;
+        };
+        let msg_ts = info.message_timestamp.unwrap_or(0) as i64;
+        if cutoff_ts > 0 && msg_ts < cutoff_ts {
+            skipped_old += 1;
+            continue;
+        }
+        let Some(ref msg_id) = info.key.id else {
+            continue;
+        };
+        let sender_jid = info
+            .key
+            .participant
+            .clone()
+            .or_else(|| info.participant.clone())
+            .or_else(|| {
+                if info.key.from_me.unwrap_or(false) {
+                    Some("me".to_string())
+                } else {
+                    info.key.remote_jid.clone()
+                }
+            })
+            .unwrap_or_else(|| chat_jid.clone());
+        let Some(wa_msg) = info.message.as_option() else {
+            continue;
+        };
+        let inner = unwrap_to_inner(wa_msg);
+        let (kind, body) = extract_history_message_summary(inner);
+        rows.push((
+            chat_jid.clone(),
+            sender_jid,
+            msg_id.clone(),
+            kind.to_string(),
+            body,
+            msg_ts,
+        ));
+    }
+    (rows, skipped_old)
+}
+
+/// Extract a compact `(content_kind, body_text)` summary for HistorySync messages.
+fn extract_history_message_summary(msg: &wa::Message) -> (&'static str, Option<String>) {
+    if let Some(ref text) = msg.conversation {
+        return ("text", Some(text.clone()));
+    }
+    if let Some(ext) = msg.extended_text_message.as_option() {
+        return ("text", ext.text.clone());
+    }
+    if let Some(img) = msg.image_message.as_option() {
+        return ("image", img.caption.clone().or_else(|| Some("[image]".to_string())));
+    }
+    if let Some(vid) = msg.video_message.as_option() {
+        return ("video", vid.caption.clone().or_else(|| Some("[video]".to_string())));
+    }
+    if let Some(doc) = msg.document_message.as_option() {
+        let name = doc.file_name.as_deref().unwrap_or("document");
+        let desc = match doc.caption.as_deref() {
+            Some(c) if !c.is_empty() => format!("[document: {name}] {c}"),
+            _ => format!("[document: {name}]"),
+        };
+        return ("document", Some(desc));
+    }
+    if msg.audio_message.as_option().is_some() {
+        return ("audio", Some("[audio]".to_string()));
+    }
+    if msg.sticker_message.as_option().is_some() {
+        return ("sticker", Some("[sticker]".to_string()));
+    }
+    if let Some(poll) = msg.poll_creation_message.as_option() {
+        return ("poll", poll.name.clone().or_else(|| Some("[poll]".to_string())));
+    }
+    if let Some(poll) = msg.poll_creation_message_v2.as_option() {
+        return ("poll", poll.name.clone().or_else(|| Some("[poll]".to_string())));
+    }
+    if let Some(poll) = msg.poll_creation_message_v3.as_option() {
+        return ("poll", poll.name.clone().or_else(|| Some("[poll]".to_string())));
+    }
+    if let Some(loc) = msg.location_message.as_option() {
+        let label = loc.name.clone().or_else(|| loc.address.clone()).unwrap_or_else(|| "[location]".to_string());
+        return ("location", Some(label));
+    }
+    if let Some(react) = msg.reaction_message.as_option() {
+        return ("reaction", react.text.clone());
+    }
+    ("other", None)
+}
 
 /// Unwrap ephemeral/view-once wrappers to reach the inner leaf message.
 /// Returns a reference to the innermost message (or the original if not wrapped).

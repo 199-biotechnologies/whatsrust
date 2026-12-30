@@ -108,6 +108,13 @@ async fn main() -> Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(5);
+    let skip_history_sync = std::env::var("WHATSAPP_SKIP_HISTORY_SYNC")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let history_sync_days: u64 = std::env::var("WHATSAPP_HISTORY_DAYS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(14);
     let config = BridgeConfig {
         db_path: PathBuf::from("whatsapp.db"),
         pair_phone: std::env::var("WHATSAPP_PAIR_PHONE").ok(),
@@ -115,6 +122,8 @@ async fn main() -> Result<()> {
         health_port: api_port,
         backup_dir,
         send_burst,
+        skip_history_sync,
+        history_sync_days,
         ..Default::default()
     };
 
@@ -1333,15 +1342,31 @@ async fn cli_main(args: &[String]) -> Result<()> {
         "history" => {
             require_args(args, 2, "history <jid> [limit]")?;
             let limit = args.get(2).and_then(|v| v.parse::<i64>().ok()).unwrap_or(20);
-            let (status, body) = api::cli_get(port, &format!("/api/history?jid={}&limit={}", args[1], limit)).await?;
+            let jid = api::url_encode(&args[1]);
+            let (status, body) = api::cli_get(port, &format!("/api/history?jid={jid}&limit={limit}")).await?;
             print_json_result(status, &body)?;
             Ok(())
         }
         "search" => {
             require_args(args, 2, "search <query> [jid]")?;
-            let query = &args[1];
-            let jid_param = args.get(2).map(|j| format!("&jid={j}")).unwrap_or_default();
+            let query = api::url_encode(&args[1]);
+            let jid_param = args.get(2).map(|j| format!("&jid={}", api::url_encode(j))).unwrap_or_default();
             let (status, body) = api::cli_get(port, &format!("/api/search?q={query}{jid_param}")).await?;
+            print_json_result(status, &body)?;
+            Ok(())
+        }
+        "chats" => {
+            let limit = args.get(1).and_then(|v| v.parse::<i64>().ok()).unwrap_or(50);
+            let (status, body) = api::cli_get(port, &format!("/api/chats?limit={limit}")).await?;
+            print_json_result(status, &body)?;
+            Ok(())
+        }
+        "contacts" => {
+            let q = args
+                .get(1)
+                .map(|v| format!("?q={}", api::url_encode(v)))
+                .unwrap_or_default();
+            let (status, body) = api::cli_get(port, &format!("/api/contacts{q}")).await?;
             print_json_result(status, &body)?;
             Ok(())
         }
@@ -1528,6 +1553,8 @@ fn print_cli_help() {
     println!("  whatsrust mcp                          MCP server (JSON-RPC over stdio)");
     println!("  whatsrust history <jid> [limit]        Recent messages for a chat");
     println!("  whatsrust search <query> [jid]         Search message history");
+    println!("  whatsrust chats [limit]                List stored/synced chats");
+    println!("  whatsrust contacts [query]             Search contacts (JID/LID/phone/name)");
     println!();
     println!("ENVIRONMENT:");
     println!("  WHATSRUST_PORT   API port (default: 7270, fallback: HEALTH_PORT)");

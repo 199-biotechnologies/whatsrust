@@ -229,13 +229,16 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> Option<HttpRequest>
     let method = parts.next()?.to_string();
     let raw_path = parts.next()?.to_string();
 
-    // Split path and query
+    // Split path and query (percent-decoding keys and values)
     let (path, query) = if let Some(idx) = raw_path.find('?') {
         let q = raw_path[idx + 1..]
             .split('&')
             .filter_map(|pair| {
                 let mut kv = pair.splitn(2, '=');
-                Some((kv.next()?.to_string(), kv.next().unwrap_or("").to_string()))
+                Some((
+                    url_decode(kv.next()?),
+                    url_decode(kv.next().unwrap_or("")),
+                ))
             })
             .collect();
         (raw_path[..idx].to_string(), q)
@@ -320,6 +323,8 @@ async fn handle_request(bridge: &WhatsAppBridge, req: &HttpRequest, is_loopback:
         ("GET", "/api/group-info") => handle_group_info(bridge, req).await,
         ("GET", "/api/history") => handle_history(bridge, req).await,
         ("GET", "/api/search") => handle_search(bridge, req).await,
+        ("GET", "/api/chats") => handle_chats(bridge, req).await,
+        ("GET", "/api/contacts") => handle_contacts(bridge, req).await,
 
         // Messaging
         ("POST", "/api/send") => handle_send(bridge, &req.body, req.query_get("sync") == Some("true")).await,
@@ -907,6 +912,67 @@ async fn handle_search(bridge: &WhatsAppBridge, req: &HttpRequest) -> Vec<u8> {
         Ok(rows) => {
             let count = rows.len();
             json_ok(json!({"messages": rows, "count": count}))
+        }
+        Err(e) => json_err(500, &e.to_string()),
+    }
+}
+
+pub fn url_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'@') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub fn url_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+async fn handle_chats(bridge: &WhatsAppBridge, req: &HttpRequest) -> Vec<u8> {
+    let limit: i64 = req.query_get("limit").and_then(|v| v.parse().ok()).unwrap_or(50).clamp(1, 500);
+    match bridge.store().list_chats(limit).await {
+        Ok(rows) => {
+            let count = rows.len();
+            json_ok(json!({"chats": rows, "count": count}))
+        }
+        Err(e) => json_err(500, &e.to_string()),
+    }
+}
+
+async fn handle_contacts(bridge: &WhatsAppBridge, req: &HttpRequest) -> Vec<u8> {
+    let q = req.query_get("q").filter(|s| !s.is_empty());
+    let limit: i64 = req.query_get("limit").and_then(|v| v.parse().ok()).unwrap_or(100).clamp(1, 500);
+    match bridge.store().search_contacts(q, limit).await {
+        Ok(rows) => {
+            let count = rows.len();
+            json_ok(json!({"contacts": rows, "count": count}))
         }
         Err(e) => json_err(500, &e.to_string()),
     }
@@ -1576,5 +1642,14 @@ mod tests {
         assert!(frame.contains("\"sender_raw\":\"15551234567@s.whatsapp.net\""));
         assert!(frame.contains("\"sequence\":7"));
         assert!(frame.contains("\"content\":{\"type\":\"text\",\"body\":\"hello\",\"link_preview\":null}"));
+    }
+
+    #[test]
+    fn test_query_url_encode_decode_roundtrip() {
+        let original = "Luiz Alencar & Família ❤";
+        let encoded = url_encode(original);
+        assert!(!encoded.contains(' '));
+        assert!(!encoded.contains('&'));
+        assert_eq!(url_decode(&encoded), original);
     }
 }

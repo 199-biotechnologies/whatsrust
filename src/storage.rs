@@ -232,6 +232,28 @@ CREATE INDEX IF NOT EXISTS idx_outbound_wa_id ON outbound_queue(wa_message_id);
 CREATE INDEX IF NOT EXISTS idx_inbound_chat_ts ON inbound_messages(chat_jid, timestamp);
 CREATE INDEX IF NOT EXISTS idx_inbound_msg_id ON inbound_messages(message_id);
 
+-- Chat directory (last interaction, title)
+CREATE TABLE IF NOT EXISTS chats (
+    jid TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    is_group INTEGER NOT NULL DEFAULT 0,
+    last_message_ts INTEGER NOT NULL DEFAULT 0,
+    last_message_preview TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+
+-- Contact directory (JID <-> LID <-> phone <-> name)
+CREATE TABLE IF NOT EXISTS contacts (
+    jid TEXT PRIMARY KEY,
+    lid TEXT NOT NULL DEFAULT '',
+    phone TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_contacts_phone ON contacts(phone);
+CREATE INDEX IF NOT EXISTS idx_contacts_lid ON contacts(lid);
+DELETE FROM contacts WHERE jid LIKE '%@g.us' OR jid LIKE '%@broadcast' OR jid LIKE '%@newsletter';
+
 -- Message secrets (v0.9.0 MsgSecretStore)
 CREATE TABLE IF NOT EXISTS msg_secrets (
     chat TEXT NOT NULL,
@@ -291,6 +313,23 @@ pub struct InboundRow {
 pub struct PruneStats {
     pub sent_deleted: u32,
     pub inbound_deleted: u32,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ChatRow {
+    pub jid: String,
+    pub name: String,
+    pub is_group: bool,
+    pub last_message_ts: i64,
+    pub last_message_preview: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ContactRow {
+    pub jid: String,
+    pub lid: String,
+    pub phone: String,
+    pub name: String,
 }
 
 impl Store {
@@ -598,6 +637,37 @@ impl Store {
         .await
     }
 
+    /// Batch-insert history sync messages in a single SQLite transaction.
+    pub async fn insert_inbound_batch(
+        &self,
+        rows: Vec<(String, String, String, String, Option<String>, i64)>,
+    ) -> Result<usize> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let ts = now_secs();
+        self.run(move |c| {
+            let tx = c.unchecked_transaction().map_err(db_err)?;
+            let mut inserted = 0usize;
+            {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "INSERT OR IGNORE INTO inbound_messages (chat_jid, sender_jid, message_id, content_kind, body_text, timestamp, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    )
+                    .map_err(db_err)?;
+                for (cj, sj, mid, ck, bt, msg_ts) in rows {
+                    inserted += stmt
+                        .execute(params![cj, sj, mid, ck, bt, msg_ts, ts])
+                        .map_err(db_err)?;
+                }
+            }
+            tx.commit().map_err(db_err)?;
+            Ok(inserted)
+        })
+        .await
+    }
+
     /// Search inbound message history. Returns recent messages matching filters.
     pub async fn search_inbound(
         &self,
@@ -670,6 +740,223 @@ impl Store {
                 )
                 .map_err(db_err)? as u32;
             Ok(n)
+        })
+        .await
+    }
+
+    // -----------------------------------------------------------------------
+    // Chat & contact directory (chats + contacts commands)
+    // -----------------------------------------------------------------------
+
+    /// Insert or update a chat's display name and last interaction timestamp.
+    pub async fn upsert_chat(
+        &self,
+        jid: &str,
+        name: Option<&str>,
+        is_group: bool,
+        last_message_ts: i64,
+        last_message_preview: Option<&str>,
+    ) -> Result<()> {
+        let j = jid.to_owned();
+        let n = name.unwrap_or("").to_owned();
+        let p = last_message_preview.unwrap_or("").to_owned();
+        let ts = now_secs();
+        self.run(move |c| {
+            c.execute(
+                "INSERT INTO chats (jid, name, is_group, last_message_ts, last_message_preview, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(jid) DO UPDATE SET
+                    name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END,
+                    is_group = excluded.is_group,
+                    last_message_ts = MAX(chats.last_message_ts, excluded.last_message_ts),
+                    last_message_preview = CASE
+                        WHEN excluded.last_message_ts >= chats.last_message_ts AND excluded.last_message_preview != ''
+                        THEN excluded.last_message_preview
+                        ELSE chats.last_message_preview
+                    END,
+                    updated_at = excluded.updated_at",
+                params![j, n, is_group as i32, last_message_ts, p, ts],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// List known chats ordered by last interaction descending.
+    /// Merges explicit `chats` rows with any `inbound_messages` chat JIDs.
+    pub async fn list_chats(&self, limit: i64) -> Result<Vec<ChatRow>> {
+        let lim = limit.clamp(1, 500);
+        self.run(move |c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT jid, name, is_group, last_ts, preview FROM (
+                        SELECT
+                            COALESCE(c.jid, m.chat_jid) AS jid,
+                            COALESCE(NULLIF(c.name, ''), ct.name, '') AS name,
+                            COALESCE(c.is_group, CASE WHEN COALESCE(c.jid, m.chat_jid) LIKE '%@g.us' THEN 1 ELSE 0 END) AS is_group,
+                            MAX(COALESCE(c.last_message_ts, 0), COALESCE(m.max_ts, 0)) AS last_ts,
+                            COALESCE(c.last_message_preview, '') AS preview
+                        FROM chats c
+                        LEFT JOIN (
+                            SELECT chat_jid, MAX(timestamp) AS max_ts
+                            FROM inbound_messages
+                            GROUP BY chat_jid
+                        ) m ON m.chat_jid = c.jid
+                        LEFT JOIN contacts ct ON ct.jid = c.jid
+                        UNION
+                        SELECT
+                            m.chat_jid AS jid,
+                            COALESCE(ct.name, '') AS name,
+                            CASE WHEN m.chat_jid LIKE '%@g.us' THEN 1 ELSE 0 END AS is_group,
+                            m.max_ts AS last_ts,
+                            '' AS preview
+                        FROM (
+                            SELECT chat_jid, MAX(timestamp) AS max_ts
+                            FROM inbound_messages
+                            GROUP BY chat_jid
+                        ) m
+                        LEFT JOIN chats c ON c.jid = m.chat_jid
+                        LEFT JOIN contacts ct ON ct.jid = m.chat_jid
+                        WHERE c.jid IS NULL
+                    )
+                    ORDER BY last_ts DESC, jid ASC
+                    LIMIT ?1",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![lim], |r| {
+                    Ok(ChatRow {
+                        jid: r.get(0)?,
+                        name: r.get(1)?,
+                        is_group: r.get::<_, i32>(2)? != 0,
+                        last_message_ts: r.get(3)?,
+                        last_message_preview: r.get(4)?,
+                    })
+                })
+                .map_err(db_err)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(db_err)
+        })
+        .await
+    }
+
+    /// Insert or update a contact record (JID, LID, phone, display name).
+    pub async fn upsert_contact(
+        &self,
+        jid: &str,
+        lid: Option<&str>,
+        phone: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<()> {
+        if jid.is_empty()
+            || jid.ends_with("@g.us")
+            || jid.ends_with("@broadcast")
+            || jid.ends_with("@newsletter")
+        {
+            return Ok(());
+        }
+        let j = jid.to_owned();
+        let l = lid.unwrap_or("").to_owned();
+        let p = phone.unwrap_or("").to_owned();
+        let n = name.unwrap_or("").to_owned();
+        let ts = now_secs();
+        self.run(move |c| {
+            c.execute(
+                "INSERT INTO contacts (jid, lid, phone, name, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(jid) DO UPDATE SET
+                    lid = CASE WHEN excluded.lid != '' THEN excluded.lid ELSE contacts.lid END,
+                    phone = CASE WHEN excluded.phone != '' THEN excluded.phone ELSE contacts.phone END,
+                    name = CASE WHEN excluded.name != '' THEN excluded.name ELSE contacts.name END,
+                    updated_at = excluded.updated_at",
+                params![j, l, p, n, ts],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Search contacts (combining `contacts` and `lid_pn_mapping`) by name, phone, LID, or JID.
+    pub async fn search_contacts(&self, query: Option<&str>, limit: i64) -> Result<Vec<ContactRow>> {
+        let q = query.map(|s| format!("%{}%", s.to_lowercase()));
+        let lim = limit.clamp(1, 500);
+        self.run(move |c| {
+            let sql = if q.is_some() {
+                "SELECT jid, lid, phone, name FROM (
+                    SELECT
+                        c.jid AS jid,
+                        COALESCE(NULLIF(c.lid, ''), m.lid, '') AS lid,
+                        COALESCE(NULLIF(c.phone, ''), m.phone_number, '') AS phone,
+                        c.name AS name
+                    FROM contacts c
+                    LEFT JOIN lid_pn_mapping m
+                        ON (c.lid != '' AND m.lid = c.lid)
+                        OR (c.phone != '' AND m.phone_number = c.phone)
+                    WHERE c.jid NOT LIKE '%@g.us'
+                      AND c.jid NOT LIKE '%@broadcast'
+                      AND c.jid NOT LIKE '%@newsletter'
+                    UNION
+                    SELECT
+                        m.phone_number || '@s.whatsapp.net' AS jid,
+                        m.lid AS lid,
+                        m.phone_number AS phone,
+                        COALESCE(c.name, '') AS name
+                    FROM lid_pn_mapping m
+                    LEFT JOIN contacts c ON c.phone = m.phone_number OR c.lid = m.lid
+                    WHERE c.jid IS NULL
+                )
+                WHERE LOWER(name) LIKE ?1
+                   OR LOWER(phone) LIKE ?1
+                   OR LOWER(lid) LIKE ?1
+                   OR LOWER(jid) LIKE ?1
+                ORDER BY CASE WHEN name != '' THEN 0 ELSE 1 END, name ASC, phone ASC
+                LIMIT ?2"
+            } else {
+                "SELECT jid, lid, phone, name FROM (
+                    SELECT
+                        c.jid AS jid,
+                        COALESCE(NULLIF(c.lid, ''), m.lid, '') AS lid,
+                        COALESCE(NULLIF(c.phone, ''), m.phone_number, '') AS phone,
+                        c.name AS name
+                    FROM contacts c
+                    LEFT JOIN lid_pn_mapping m
+                        ON (c.lid != '' AND m.lid = c.lid)
+                        OR (c.phone != '' AND m.phone_number = c.phone)
+                    WHERE c.jid NOT LIKE '%@g.us'
+                      AND c.jid NOT LIKE '%@broadcast'
+                      AND c.jid NOT LIKE '%@newsletter'
+                    UNION
+                    SELECT
+                        m.phone_number || '@s.whatsapp.net' AS jid,
+                        m.lid AS lid,
+                        m.phone_number AS phone,
+                        COALESCE(c.name, '') AS name
+                    FROM lid_pn_mapping m
+                    LEFT JOIN contacts c ON c.phone = m.phone_number OR c.lid = m.lid
+                    WHERE c.jid IS NULL
+                )
+                ORDER BY CASE WHEN name != '' THEN 0 ELSE 1 END, name ASC, phone ASC
+                LIMIT ?1"
+            };
+            let mut stmt = c.prepare(sql).map_err(db_err)?;
+            let mapper = |r: &rusqlite::Row<'_>| {
+                Ok(ContactRow {
+                    jid: r.get(0)?,
+                    lid: r.get(1)?,
+                    phone: r.get(2)?,
+                    name: r.get(3)?,
+                })
+            };
+            let rows = if let Some(ref pattern) = q {
+                stmt.query_map(params![pattern, lim], mapper)
+            } else {
+                stmt.query_map(params![lim], mapper)
+            }
+            .map_err(db_err)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(db_err)
         })
         .await
     }
@@ -2418,6 +2705,73 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_chats_and_contacts_directory() {
+        use wacore::store::traits::ProtocolStore;
+
+        let root = unique_test_dir("chats-contacts");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::new(&root.join("whatsapp.db")).unwrap();
+
+        // Group JIDs must never pollute the contacts table
+        store
+            .upsert_contact("120363420954289143@g.us", Some("10853"), Some("5511990039910"), Some("Alice"))
+            .await
+            .unwrap();
+        assert!(store.search_contacts(None, 50).await.unwrap().is_empty());
+
+        // Individual contact + LID <-> PN mapping merge
+        let mapping = wacore::store::traits::LidPnMappingEntry {
+            lid: "108538168881399".to_string(),
+            phone_number: "5511990039910".to_string(),
+            created_at: 100,
+            updated_at: 100,
+            learning_source: "usync".to_string(),
+        };
+        store.put_lid_mapping(&mapping).await.unwrap();
+        store
+            .upsert_contact("5511990039910@s.whatsapp.net", None, Some("5511990039910"), Some("Alice Silva"))
+            .await
+            .unwrap();
+
+        let found = store.search_contacts(Some("alice"), 10).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "Alice Silva");
+        assert_eq!(found[0].lid, "108538168881399");
+        assert_eq!(found[0].phone, "5511990039910");
+
+        // Chats directory keeps group title separate from sender contacts
+        store
+            .upsert_chat("120363420954289143@g.us", Some("Team Group"), true, 2000, Some("hello team"))
+            .await
+            .unwrap();
+        store
+            .upsert_chat("5511990039910@s.whatsapp.net", None, false, 1500, Some("hi"))
+            .await
+            .unwrap();
+
+        let chats = store.list_chats(10).await.unwrap();
+        assert_eq!(chats.len(), 2);
+        assert_eq!(chats[0].jid, "120363420954289143@g.us");
+        assert_eq!(chats[0].name, "Team Group");
+        assert!(chats[0].is_group);
+        assert_eq!(chats[1].jid, "5511990039910@s.whatsapp.net");
+        assert_eq!(chats[1].name, "Alice Silva");
+        assert!(!chats[1].is_group);
+
+        // Batch history sync insert deduplicates message_ids
+        let inserted = store
+            .insert_inbound_batch(vec![
+                ("120363420954289143@g.us".into(), "5511990039910".into(), "MSG1".into(), "text".into(), Some("first".into()), 1900),
+                ("120363420954289143@g.us".into(), "5511990039910".into(), "MSG1".into(), "text".into(), Some("first".into()), 1900),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(inserted, 1);
 
         let _ = std::fs::remove_dir_all(&root);
     }
