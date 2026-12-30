@@ -266,9 +266,20 @@ CREATE TABLE IF NOT EXISTS msg_secrets (
     message_ts INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (chat, sender, msg_id)
 );
+
+-- Inbound media metadata (v9): files stored under <db_dir>/media/
+CREATE TABLE IF NOT EXISTS media_files (
+    message_id TEXT PRIMARY KEY,
+    chat_jid TEXT NOT NULL DEFAULT '',
+    mime_type TEXT NOT NULL DEFAULT '',
+    filename TEXT NOT NULL DEFAULT '',
+    file_path TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL DEFAULT 0
+);
 ";
 
-const CURRENT_SCHEMA_VERSION: i64 = 8;
+const CURRENT_SCHEMA_VERSION: i64 = 9;
 
 #[cfg(unix)]
 fn secure_backup_permissions(path: &Path) -> Result<()> {
@@ -296,6 +307,7 @@ fn secure_backup_permissions(_path: &Path) -> Result<()> {
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    media_dir: PathBuf,
 }
 
 /// A row from the inbound message history table.
@@ -308,6 +320,19 @@ pub struct InboundRow {
     pub content_kind: String,
     pub body_text: Option<String>,
     pub timestamp: i64,
+    pub has_media: bool,
+    pub mime_type: Option<String>,
+}
+
+/// Metadata for an inbound media file persisted on disk.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MediaRow {
+    pub message_id: String,
+    pub chat_jid: String,
+    pub mime_type: String,
+    pub filename: String,
+    pub file_path: String,
+    pub size_bytes: i64,
 }
 
 /// Statistics from a prune operation.
@@ -359,9 +384,21 @@ impl Store {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(db_err)?;
         run_schema_migrations(&conn, schema_version)?;
+        let media_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join("media");
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            media_dir,
         })
+    }
+
+    /// Directory where inbound media files are stored (sibling `media/` of the DB).
+    #[allow(dead_code)]
+    pub fn media_dir(&self) -> &Path {
+        &self.media_dir
     }
 
     /// Run a blocking database operation on a dedicated thread.
@@ -736,8 +773,12 @@ impl Store {
         let before = before_ts.unwrap_or(i64::MAX);
         self.run(move |c| {
             let mut sql = String::from(
-                "SELECT id, chat_jid, sender_jid, message_id, content_kind, body_text, timestamp
-                 FROM inbound_messages WHERE timestamp < ?1"
+                "SELECT i.id, i.chat_jid, i.sender_jid, i.message_id, i.content_kind, i.body_text, i.timestamp,
+                        CASE WHEN m.message_id IS NOT NULL THEN 1 ELSE 0 END AS has_media,
+                        m.mime_type
+                 FROM inbound_messages i
+                 LEFT JOIN media_files m ON m.message_id = i.message_id
+                 WHERE i.timestamp < ?1"
             );
             let mut params_vec: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(before)];
             if !chat_jids.is_empty() {
@@ -748,13 +789,13 @@ impl Store {
                         format!("?{}", params_vec.len())
                     })
                     .collect();
-                sql.push_str(&format!(" AND chat_jid IN ({})", placeholders.join(",")));
+                sql.push_str(&format!(" AND i.chat_jid IN ({})", placeholders.join(",")));
             }
             if let Some(ref search) = q {
-                sql.push_str(&format!(" AND body_text LIKE ?{} ESCAPE '\\'", params_vec.len() + 1));
+                sql.push_str(&format!(" AND i.body_text LIKE ?{} ESCAPE '\\'", params_vec.len() + 1));
                 params_vec.push(Box::new(search.clone()));
             }
-            sql.push_str(&format!(" ORDER BY timestamp DESC LIMIT ?{}", params_vec.len() + 1));
+            sql.push_str(&format!(" ORDER BY i.timestamp DESC LIMIT ?{}", params_vec.len() + 1));
             params_vec.push(Box::new(limit));
 
             let params_refs: Vec<&dyn rusqlite::types::ToSql> = params_vec.iter().map(|p| p.as_ref()).collect();
@@ -768,9 +809,104 @@ impl Store {
                     content_kind: row.get(4)?,
                     body_text: row.get(5)?,
                     timestamp: row.get(6)?,
+                    has_media: row.get::<_, i64>(7)? != 0,
+                    mime_type: row.get(8)?,
                 })
             }).map_err(db_err)?;
             rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db_err)
+        })
+        .await
+    }
+
+    // -----------------------------------------------------------------------
+    // Inbound media storage
+    // -----------------------------------------------------------------------
+
+    /// Persist inbound media bytes to `<db_dir>/media/` and record metadata in SQLite.
+    /// Returns the stored media metadata row.
+    pub async fn save_inbound_media(
+        &self,
+        message_id: &str,
+        chat_jid: &str,
+        mime_type: &str,
+        original_filename: Option<&str>,
+        kind: &str,
+        data: &[u8],
+    ) -> Result<MediaRow> {
+        let safe_id = sanitize_message_id_for_path(message_id);
+        let ext = extension_for_media(mime_type, kind, original_filename);
+        let default_name = format!("{safe_id}.{ext}");
+        let filename = match original_filename.filter(|n| !n.trim().is_empty()) {
+            Some(name) => sanitize_media_filename(name, &default_name),
+            None => default_name.clone(),
+        };
+        let media_dir = self.media_dir.clone();
+        let file_path = media_dir.join(&default_name);
+        let file_path_str = file_path.to_string_lossy().into_owned();
+        let size_bytes = data.len() as i64;
+
+        let db_mid = message_id.to_owned();
+        let db_chat = chat_jid.to_owned();
+        let db_mime = mime_type.to_owned();
+        let db_filename = filename.clone();
+        let db_path = file_path_str.clone();
+        let bytes = data.to_vec();
+        let created_at = now_secs();
+
+        self.run(move |c| {
+            std::fs::create_dir_all(&media_dir).map_err(|e| {
+                db_msg(format!("create media dir {}: {e}", media_dir.display()))
+            })?;
+            std::fs::write(&file_path, &bytes).map_err(|e| {
+                db_msg(format!("write media file {}: {e}", file_path.display()))
+            })?;
+            c.execute(
+                "INSERT INTO media_files (message_id, chat_jid, mime_type, filename, file_path, size_bytes, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(message_id) DO UPDATE SET
+                    chat_jid = excluded.chat_jid,
+                    mime_type = excluded.mime_type,
+                    filename = excluded.filename,
+                    file_path = excluded.file_path,
+                    size_bytes = excluded.size_bytes",
+                params![db_mid, db_chat, db_mime, db_filename, db_path, size_bytes, created_at],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await?;
+
+        Ok(MediaRow {
+            message_id: message_id.to_owned(),
+            chat_jid: chat_jid.to_owned(),
+            mime_type: mime_type.to_owned(),
+            filename,
+            file_path: file_path_str,
+            size_bytes,
+        })
+    }
+
+    /// Look up stored media metadata by message ID.
+    pub async fn get_media(&self, message_id: &str) -> Result<Option<MediaRow>> {
+        let mid = message_id.to_owned();
+        self.run(move |c| {
+            c.query_row(
+                "SELECT message_id, chat_jid, mime_type, filename, file_path, size_bytes
+                 FROM media_files WHERE message_id = ?1",
+                params![mid],
+                |row| {
+                    Ok(MediaRow {
+                        message_id: row.get(0)?,
+                        chat_jid: row.get(1)?,
+                        mime_type: row.get(2)?,
+                        filename: row.get(3)?,
+                        file_path: row.get(4)?,
+                        size_bytes: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(db_err)
         })
         .await
     }
@@ -1471,6 +1607,21 @@ fn run_schema_migrations(conn: &Connection, from_version: i64) -> Result<()> {
             add_table_col("contacts", "push_name", "TEXT NOT NULL DEFAULT ''")?;
         }
 
+        if from_version < 9 {
+            // v8→v9: inbound media metadata table.
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS media_files (
+                    message_id TEXT PRIMARY KEY,
+                    chat_jid TEXT NOT NULL DEFAULT '',
+                    mime_type TEXT NOT NULL DEFAULT '',
+                    filename TEXT NOT NULL DEFAULT '',
+                    file_path TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL DEFAULT 0
+                );"
+            ).map_err(db_err)?;
+        }
+
         conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
             .map_err(db_err)?;
         Ok(())
@@ -1491,6 +1642,88 @@ fn run_schema_migrations(conn: &Connection, from_version: i64) -> Result<()> {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Sanitize a message ID for use as a file name (prevents path traversal).
+fn sanitize_message_id_for_path(message_id: &str) -> String {
+    let mut out = String::with_capacity(message_id.len());
+    for ch in message_id.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    let base = if trimmed.is_empty() { "media" } else { trimmed };
+    base.chars().take(120).collect()
+}
+
+/// Sanitize a client-supplied file name (basename only, safe chars, bounded length).
+fn sanitize_media_filename(name: &str, fallback: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name).trim();
+    let cleaned: String = base
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').to_string();
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned.chars().take(200).collect()
+    }
+}
+
+/// Choose a file extension from MIME type, falling back to the original filename or media kind.
+fn extension_for_media(mime: &str, kind: &str, filename: Option<&str>) -> String {
+    let base_mime = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let ext = match base_mime.as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "audio/ogg" | "audio/opus" => "ogg",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/mp4" | "audio/m4a" | "audio/aac" | "audio/x-m4a" => "m4a",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "video/3gpp" => "3gp",
+        "video/quicktime" => "mov",
+        "application/pdf" => "pdf",
+        "text/plain" => "txt",
+        "application/zip" => "zip",
+        _ => "",
+    };
+    if !ext.is_empty() {
+        return ext.to_string();
+    }
+    if let Some(name) = filename {
+        if let Some((_, ext)) = name.rsplit_once('.') {
+            if !ext.is_empty() && ext.len() <= 8 && ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return ext.to_ascii_lowercase();
+            }
+        }
+    }
+    match kind {
+        "image" => "jpg",
+        "audio" => "ogg",
+        "video" => "mp4",
+        "sticker" => "webp",
+        _ => "bin",
+    }
+    .to_string()
+}
 
 fn serialize_keypair(kp: &KeyPair) -> Vec<u8> {
     let mut buf = Vec::with_capacity(64);
@@ -2910,6 +3143,99 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_media_metadata_roundtrip_and_sanitization() {
+        let root = unique_test_dir("media-metadata");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::new(&root.join("whatsapp.db")).unwrap();
+
+        assert!(store.get_media("missing-id").await.unwrap().is_none());
+
+        let payload = vec![0x89u8, 0x50, 0x4E, 0x47, 1, 2, 3];
+        let row = store
+            .save_inbound_media(
+                "../../evil\\image",
+                "5511999999999@s.whatsapp.net",
+                "image/png",
+                None,
+                "image",
+                &payload,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(row.mime_type, "image/png");
+        assert_eq!(row.size_bytes, payload.len() as i64);
+        assert_eq!(row.chat_jid, "5511999999999@s.whatsapp.net");
+        assert!(row.filename.ends_with(".png"));
+        assert_eq!(std::fs::read(&row.file_path).unwrap(), payload);
+
+        // File must live directly inside the media directory (no traversal).
+        let media_dir = store.media_dir().to_path_buf();
+        let stored_path = std::path::Path::new(&row.file_path);
+        assert_eq!(stored_path.parent().unwrap(), media_dir.as_path());
+        assert!(!row.filename.contains("..") && !row.filename.contains('\\'));
+
+        // Metadata is readable back from SQLite.
+        let loaded = store.get_media("../../evil\\image").await.unwrap().expect("media row");
+        assert_eq!(loaded.file_path, row.file_path);
+        assert_eq!(loaded.mime_type, "image/png");
+        assert_eq!(loaded.size_bytes, row.size_bytes);
+        assert_eq!(loaded.filename, row.filename);
+
+        // Document filename is preserved (sanitized to basename) while the file uses the message id.
+        let doc = store
+            .save_inbound_media(
+                "DOC1",
+                "5511999999999@s.whatsapp.net",
+                "application/pdf",
+                Some("..\\dir/report final.pdf"),
+                "document",
+                b"%PDF",
+            )
+            .await
+            .unwrap();
+        assert_eq!(doc.filename, "report final.pdf");
+        assert!(doc.file_path.ends_with("DOC1.pdf"));
+
+        // History/search exposes has_media and mime_type.
+        store
+            .insert_inbound(
+                "5511999999999@s.whatsapp.net",
+                "5511999999999@s.whatsapp.net",
+                "../../evil\\image",
+                "image",
+                Some("[image]"),
+                100,
+            )
+            .await
+            .unwrap();
+        store
+            .insert_inbound(
+                "5511999999999@s.whatsapp.net",
+                "5511999999999@s.whatsapp.net",
+                "TEXT1",
+                "text",
+                Some("no media here"),
+                101,
+            )
+            .await
+            .unwrap();
+        let rows = store
+            .search_inbound(Some("5511999999999@s.whatsapp.net"), None, 10, None)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        let text_row = rows.iter().find(|r| r.message_id == "TEXT1").unwrap();
+        assert!(!text_row.has_media);
+        assert!(text_row.mime_type.is_none());
+        let media_row = rows.iter().find(|r| r.message_id == "../../evil\\image").unwrap();
+        assert!(media_row.has_media);
+        assert_eq!(media_row.mime_type.as_deref(), Some("image/png"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

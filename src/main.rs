@@ -1355,6 +1355,37 @@ async fn cli_main(args: &[String]) -> Result<()> {
             print_json_result(status, &body)?;
             Ok(())
         }
+        "download" => {
+            require_args(args, 2, "download <message_id> [dest_path]")?;
+            let mid = api::url_encode(&args[1]);
+            let (status, body) = api::cli_get(port, &format!("/api/media?message_id={mid}")).await?;
+            if status != 200 {
+                print_json_result(status, &body)?;
+                return Ok(());
+            }
+            let meta: serde_json::Value = serde_json::from_slice(&body)
+                .map_err(|e| anyhow::anyhow!("invalid response from daemon: {e}"))?;
+            if let Some(dest) = args.get(2) {
+                let src = meta
+                    .get("file_path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("response missing file_path"))?;
+                std::fs::copy(src, dest)
+                    .map_err(|e| anyhow::anyhow!("failed to copy {src} to {dest}: {e}"))?;
+                let out = json!({
+                    "ok": true,
+                    "message_id": meta.get("message_id").and_then(|v| v.as_str()).unwrap_or(&args[1]),
+                    "saved_to": dest,
+                    "mime_type": meta.get("mime_type").cloned().unwrap_or(serde_json::Value::Null),
+                    "filename": meta.get("filename").cloned().unwrap_or(serde_json::Value::Null),
+                    "size_bytes": meta.get("size_bytes").cloned().unwrap_or(json!(0)),
+                });
+                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+            } else {
+                print_json_result(status, &body)?;
+            }
+            Ok(())
+        }
         "chats" => {
             let mut limit = 50_i64;
             let mut unread_only = false;
@@ -1568,6 +1599,7 @@ fn print_cli_help() {
     println!("  whatsrust mcp                          MCP server (JSON-RPC over stdio)");
     println!("  whatsrust history <jid> [limit]        Recent messages for a chat");
     println!("  whatsrust search <query> [jid]         Search message history");
+    println!("  whatsrust download <message_id> [dest] Show stored media info or copy media file to dest");
     println!("  whatsrust chats [limit] [--unread]     List stored/synced chats (with unread counts)");
     println!("  whatsrust contacts [query]             Search contacts (JID/LID/phone/name)");
     println!();

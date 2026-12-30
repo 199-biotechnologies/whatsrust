@@ -2561,6 +2561,25 @@ async fn handle_event(
                         flags: ctx_meta.flags,
                     };
 
+                    // Persist downloaded media bytes to disk + metadata table
+                    if let Some(data) = inbound.media_bytes() {
+                        let mime = inbound.media_mime().unwrap_or("application/octet-stream");
+                        let original_filename = match &inbound.content {
+                            InboundContent::Document { filename, .. } => Some(filename.as_str()),
+                            _ => None,
+                        };
+                        if let Err(e) = store.save_inbound_media(
+                            &inbound.id,
+                            &inbound.jid,
+                            mime,
+                            original_filename,
+                            inbound.content.kind(),
+                            data,
+                        ).await {
+                            warn!(error = %e, id = %inbound.id, "failed to persist inbound media");
+                        }
+                    }
+
                     // Persist to history table + chats/contacts directory
                     let body_text = inbound.content.display_text();
                     let body_opt = if body_text.is_empty() { None } else { Some(body_text.as_str()) };

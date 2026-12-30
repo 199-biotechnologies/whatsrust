@@ -162,6 +162,10 @@ fn tool_definitions() -> Vec<Value> {
                 "jid":{"type":"string","description":"Limit to specific chat (optional)"},
                 "limit":{"type":"integer"}
             },"required":["q"]})),
+        tool_def("whatsrust_download", "Get metadata and file path of stored inbound media for a message",
+            json!({"type":"object","properties":{
+                "message_id":{"type":"string","description":"Inbound message ID"}
+            },"required":["message_id"]})),
         tool_def("whatsrust_chats", "List synced/stored chats ordered by last interaction, including unread counts",
             json!({"type":"object","properties":{
                 "limit":{"type":"integer","description":"Max chats to return (default 50)"},
@@ -285,6 +289,10 @@ fn call_tool(name: &str, args: &Value, port: u16) -> Value {
             let mut url = format!("/api/search?q={q}&limit={limit}");
             if let Some(j) = jid { url.push_str(&format!("&jid={}", crate::api::url_encode(j))); }
             http_get(port, &url)
+        }
+        "whatsrust_download" => {
+            let mid = crate::api::url_encode(args.get("message_id").and_then(|v| v.as_str()).unwrap_or(""));
+            http_get(port, &format!("/api/media?message_id={mid}"))
         }
         "whatsrust_chats" => {
             let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(50);

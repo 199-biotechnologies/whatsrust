@@ -323,6 +323,7 @@ async fn handle_request(bridge: &WhatsAppBridge, req: &HttpRequest, is_loopback:
         ("GET", "/api/group-info") => handle_group_info(bridge, req).await,
         ("GET", "/api/history") => handle_history(bridge, req).await,
         ("GET", "/api/search") => handle_search(bridge, req).await,
+        ("GET", "/api/media") => handle_media_info(bridge, req).await,
         ("GET", "/api/chats") => handle_chats(bridge, req).await,
         ("GET", "/api/contacts") => handle_contacts(bridge, req).await,
 
@@ -913,6 +914,24 @@ async fn handle_search(bridge: &WhatsAppBridge, req: &HttpRequest) -> Vec<u8> {
             let count = rows.len();
             json_ok(json!({"messages": rows, "count": count}))
         }
+        Err(e) => json_err(500, &e.to_string()),
+    }
+}
+
+async fn handle_media_info(bridge: &WhatsAppBridge, req: &HttpRequest) -> Vec<u8> {
+    let message_id = match req.query_get("message_id") {
+        Some(id) if !id.is_empty() => id,
+        _ => return json_err(400, "missing ?message_id= parameter"),
+    };
+    match bridge.store().get_media(message_id).await {
+        Ok(Some(row)) => json_ok(json!({
+            "message_id": row.message_id,
+            "file_path": row.file_path,
+            "mime_type": row.mime_type,
+            "filename": row.filename,
+            "size_bytes": row.size_bytes,
+        })),
+        Ok(None) => json_err(404, "media not found for message_id"),
         Err(e) => json_err(500, &e.to_string()),
     }
 }
