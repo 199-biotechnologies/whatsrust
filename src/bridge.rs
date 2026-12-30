@@ -949,21 +949,35 @@ impl WhatsAppBridge {
         let jid = parse_jid(group_jid)?;
         let client = get_client_handle(&self.client_handle).context("not connected")?;
         let metadata = client.groups().fetch_metadata(&jid).await?;
+        let mut participants = Vec::with_capacity(metadata.participants.len());
+        for p in metadata.participants {
+            let is_admin = p.is_admin();
+            let jid_str = p.jid.to_string();
+            let phone_jid = p.phone_number.as_ref().map(|pn| pn.to_string());
+            let lid_jid = p.lid.as_ref().map(|lid| lid.to_string());
+            let display_name = p
+                .details
+                .as_ref()
+                .and_then(|d| d.display_name.as_deref())
+                .map(|s| s.to_string());
+            let ident = resolve_contact_identity(
+                &self.store,
+                &jid_str,
+                phone_jid.as_deref(),
+                lid_jid.as_deref(),
+            )
+            .await;
+            persist_contact_identity(&self.store, &ident, display_name.as_deref(), display_name.as_deref()).await;
+            participants.push(GroupParticipantInfo {
+                jid: jid_str,
+                phone: phone_jid,
+                is_admin,
+            });
+        }
         let info = GroupInfo {
             jid: metadata.id.to_string(),
             subject: metadata.subject.unwrap_or_default(),
-            participants: metadata
-                .participants
-                .into_iter()
-                .map(|p| {
-                    let is_admin = p.is_admin();
-                    GroupParticipantInfo {
-                        jid: p.jid.to_string(),
-                        phone: p.phone_number.map(|pn| pn.to_string()),
-                        is_admin,
-                    }
-                })
-                .collect(),
+            participants,
         };
         self.group_cache.lock().insert(group_jid.to_string(), info.clone());
         Ok(info)
@@ -1623,17 +1637,33 @@ impl WhatsAppBridge {
             .map_err(|e| anyhow::anyhow!("unarchive_chat: {e}"))
     }
 
-    /// Mark a chat as read (syncs across linked devices).
+    /// Mark a chat as read (syncs across linked devices and persists locally).
     pub async fn mark_chat_as_read(&self, jid: &str) -> Result<()> {
         let target = parse_jid(jid)?;
+        let key = target.to_string();
+        self.store.mark_chat_read(&key).await?;
+        if let Some(alt) = self.store.alternate_jid(&key).await {
+            let _ = self.store.mark_chat_read(&alt).await;
+        }
+        if jid != key {
+            let _ = self.store.mark_chat_read(jid).await;
+        }
         let client = get_client_handle(&self.client_handle).context("not connected")?;
         client.chat_actions().mark_chat_as_read(&target, true, None).await
             .map_err(|e| anyhow::anyhow!("mark_chat_as_read: {e}"))
     }
 
-    /// Mark a chat as unread (syncs across linked devices).
+    /// Mark a chat as unread (syncs across linked devices and persists locally).
     pub async fn mark_chat_as_unread(&self, jid: &str) -> Result<()> {
         let target = parse_jid(jid)?;
+        let key = target.to_string();
+        self.store.mark_chat_unread(&key).await?;
+        if let Some(alt) = self.store.alternate_jid(&key).await {
+            let _ = self.store.mark_chat_unread(&alt).await;
+        }
+        if jid != key {
+            let _ = self.store.mark_chat_unread(jid).await;
+        }
         let client = get_client_handle(&self.client_handle).context("not connected")?;
         client.chat_actions().mark_chat_as_read(&target, false, None).await
             .map_err(|e| anyhow::anyhow!("mark_chat_as_unread: {e}"))
@@ -2547,29 +2577,45 @@ async fn handle_event(
                     };
                     let _ = store.upsert_chat(&inbound.jid, chat_name_opt, inbound.is_group, inbound.timestamp, body_opt).await;
                     if !inbound.is_from_me {
-                        let lid_opt = if info.source.sender.server == "lid" {
-                            Some(info.source.sender.user.to_string())
+                        let _ = store.increment_unread(&inbound.jid).await;
+                    }
+                    if !inbound.is_group || !inbound.is_from_me {
+                        let raw_contact = if inbound.is_group {
+                            inbound.sender_raw.as_str()
                         } else {
+                            chat_jid_raw.as_str()
+                        };
+                        let alt_pn = sender_alt
+                            .filter(|j| j.server == "s.whatsapp.net")
+                            .map(|j| j.to_string());
+                        let alt_lid = sender_alt
+                            .filter(|j| j.server == "lid")
+                            .map(|j| j.to_string());
+                        let phone_hint = if inbound.sender.chars().all(|c| c.is_ascii_digit()) {
+                            Some(format!("{}@s.whatsapp.net", inbound.sender))
+                        } else {
+                            alt_pn
+                        };
+                        let lid_hint = if info.source.sender.server == "lid" {
+                            Some(info.source.sender.to_string())
+                        } else if inbound.sender_raw.contains("@lid") {
+                            Some(inbound.sender_raw.clone())
+                        } else {
+                            alt_lid
+                        };
+                        let ident = resolve_contact_identity(
+                            store,
+                            raw_contact,
+                            phone_hint.as_deref(),
+                            lid_hint.as_deref(),
+                        )
+                        .await;
+                        let push_name = if inbound.push_name.is_empty() {
                             None
-                        };
-                        let phone_opt = if inbound.sender.chars().all(|c| c.is_ascii_digit()) {
-                            Some(inbound.sender.as_str())
                         } else {
-                            None
+                            Some(inbound.push_name.as_str())
                         };
-                        let contact_jid = if inbound.is_group {
-                            if let Some(phone) = phone_opt {
-                                format!("{phone}@s.whatsapp.net")
-                            } else {
-                                inbound.sender_raw.clone()
-                            }
-                        } else {
-                            inbound.jid.clone()
-                        };
-                        let name_opt = if !inbound.push_name.is_empty() { Some(inbound.push_name.as_str()) } else { None };
-                        if !contact_jid.is_empty() && !contact_jid.ends_with("@g.us") {
-                            let _ = store.upsert_contact(&contact_jid, lid_opt.as_deref(), phone_opt, name_opt).await;
-                        }
+                        persist_contact_identity(store, &ident, None, push_name).await;
                     }
 
                     let inbound_arc = Arc::new(inbound.clone());
@@ -2858,6 +2904,35 @@ async fn handle_event(
             );
             // Invalidate cache so next query fetches fresh data
             group_cache.lock().invalidate(&update.group_jid.to_string());
+            if let Some(participant) = update.participant.clone() {
+                let raw = participant.to_string();
+                let pn_hint = update.participant_pn.as_ref().map(|p| p.to_string());
+                let lid_hint = if participant.server == "lid" {
+                    Some(raw.clone())
+                } else {
+                    None
+                };
+                let push_name = update.notify.clone();
+                let store_clone = store.clone();
+                tokio::spawn(async move {
+                    let ident = resolve_contact_identity(
+                        &store_clone,
+                        &raw,
+                        pn_hint.as_deref(),
+                        lid_hint.as_deref(),
+                    )
+                    .await;
+                    persist_contact_identity(&store_clone, &ident, None, push_name.as_deref()).await;
+                });
+            } else if let Some(ref pn) = update.participant_pn {
+                let raw = pn.to_string();
+                let push_name = update.notify.clone();
+                let store_clone = store.clone();
+                tokio::spawn(async move {
+                    let ident = resolve_contact_identity(&store_clone, &raw, Some(&raw), None).await;
+                    persist_contact_identity(&store_clone, &ident, None, push_name.as_deref()).await;
+                });
+            }
         }
         Event::DeleteChatUpdate(update) => {
             let jid = update.jid.to_string();
@@ -2889,46 +2964,95 @@ async fn handle_event(
             debug!(jid = %update.jid, "user about/status text changed");
         }
         Event::ContactUpdated(update) => {
-            debug!(jid = %update.jid, "contact updated (from app state sync)");
+            debug!(jid = %update.jid, "contact updated (from server notification)");
+            let raw = update.jid.to_string();
+            let pn_hint = if is_phone_server(update.jid.server.as_str()) {
+                Some(raw.clone())
+            } else {
+                None
+            };
+            let lid_hint = if update.jid.server == "lid" {
+                Some(raw.clone())
+            } else {
+                None
+            };
+            let store_clone = store.clone();
+            tokio::spawn(async move {
+                let ident = resolve_contact_identity(
+                    &store_clone,
+                    &raw,
+                    pn_hint.as_deref(),
+                    lid_hint.as_deref(),
+                )
+                .await;
+                persist_contact_identity(&store_clone, &ident, None, None).await;
+            });
         }
         Event::ContactNumberChanged(update) => {
             debug!(old = %update.old_jid, new = %update.new_jid, "contact changed phone number");
+            let raw = update.new_jid.to_string();
+            let lid_hint = update.new_lid.as_ref().map(|l| l.to_string());
+            let pn_hint = if is_phone_server(update.new_jid.server.as_str()) {
+                Some(raw.clone())
+            } else {
+                None
+            };
+            let store_clone = store.clone();
+            tokio::spawn(async move {
+                let ident = resolve_contact_identity(
+                    &store_clone,
+                    &raw,
+                    pn_hint.as_deref(),
+                    lid_hint.as_deref(),
+                )
+                .await;
+                persist_contact_identity(&store_clone, &ident, None, None).await;
+            });
         }
         Event::ContactSyncRequested(_) => {
             debug!("contact sync requested by server");
         }
         Event::ContactUpdate(update) => {
-            let jid_str = update.jid.to_string();
+            let jid_raw = update.jid.to_string();
             let name = update
                 .action
                 .full_name
                 .clone()
                 .or_else(|| update.action.first_name.clone())
-                .unwrap_or_default();
-            let lid = update
+                .filter(|s| !s.is_empty());
+            let lid_hint = update
                 .action
                 .lid_jid
-                .as_deref()
-                .and_then(|s| s.split('@').next())
-                .unwrap_or_default()
-                .to_string();
-            let phone = update
+                .clone()
+                .or_else(|| {
+                    if update.jid.server == "lid" {
+                        Some(jid_raw.clone())
+                    } else {
+                        None
+                    }
+                });
+            let pn_hint = update
                 .action
                 .pn_jid
-                .as_deref()
-                .and_then(|s| s.split('@').next())
-                .unwrap_or_default()
-                .to_string();
+                .clone()
+                .or_else(|| {
+                    if is_phone_server(update.jid.server.as_str()) {
+                        Some(jid_raw.clone())
+                    } else {
+                        None
+                    }
+                });
+            debug!(jid = %jid_raw, name = ?name, "contact sync update");
             let store_clone = store.clone();
             tokio::spawn(async move {
-                let _ = store_clone
-                    .upsert_contact(
-                        &jid_str,
-                        if lid.is_empty() { None } else { Some(&lid) },
-                        if phone.is_empty() { None } else { Some(&phone) },
-                        if name.is_empty() { None } else { Some(&name) },
-                    )
-                    .await;
+                let ident = resolve_contact_identity(
+                    &store_clone,
+                    &jid_raw,
+                    pn_hint.as_deref(),
+                    lid_hint.as_deref(),
+                )
+                .await;
+                persist_contact_identity(&store_clone, &ident, name.as_deref(), None).await;
             });
         }
         Event::RetiredPushNameUpdate(_) => {}
@@ -2949,6 +3073,22 @@ async fn handle_event(
         }
         Event::MarkChatAsReadUpdate(update) => {
             debug!(jid = %update.jid, "chat marked as read/unread");
+            let jid = update.jid.to_string();
+            let read = update.action.read.unwrap_or(true);
+            let store_clone = store.clone();
+            tokio::spawn(async move {
+                let keys = match store_clone.alternate_jid(&jid).await {
+                    Some(alt) if alt != jid => vec![jid, alt],
+                    _ => vec![jid],
+                };
+                for key in keys {
+                    if read {
+                        let _ = store_clone.mark_chat_read(&key).await;
+                    } else {
+                        let _ = store_clone.mark_chat_unread(&key).await;
+                    }
+                }
+            });
         }
         Event::HistorySync(sync) => {
             let store = store.clone();
@@ -2965,15 +3105,69 @@ async fn handle_event(
                     let mut skipped_old = 0usize;
                     for conv in &sync.conversations {
                         let conv_name = conv.name.as_deref().or(conv.display_name.as_deref());
-                        let is_group = conv.id.ends_with("@g.us");
-                        let last_ts = conv.conversation_timestamp.unwrap_or(0) as i64;
-                        let _ = store.upsert_chat(&conv.id, conv_name, is_group, last_ts, None).await;
-                        if !is_group {
-                            if let Some(name) = conv_name {
-                                let _ = store.upsert_contact(&conv.id, None, None, Some(name)).await;
-                            }
+                        let is_group = conv.id.ends_with("@g.us")
+                            || conv.id.ends_with("@broadcast")
+                            || conv.id.ends_with("@newsletter");
+                        let conv_ident = if is_group {
+                            None
+                        } else {
+                            Some(
+                                resolve_contact_identity(
+                                    &store,
+                                    &conv.id,
+                                    conv.pn_jid.as_deref(),
+                                    conv.lid_jid.as_deref(),
+                                )
+                                .await,
+                            )
+                        };
+                        let chat_jid = conv_ident
+                            .as_ref()
+                            .map(|i| i.jid.clone())
+                            .unwrap_or_else(|| conv.id.clone());
+                        let last_ts = conv
+                            .conversation_timestamp
+                            .or(conv.last_msg_timestamp)
+                            .unwrap_or(0) as i64;
+                        let _ = store
+                            .upsert_chat(&chat_jid, conv_name, is_group, last_ts, None)
+                            .await;
+                        if let Some(unread) = conv.unread_count {
+                            let _ = store.set_chat_unread_count(&chat_jid, unread as i64).await;
+                        } else if conv.marked_as_unread == Some(true) {
+                            let _ = store.mark_chat_unread(&chat_jid).await;
                         }
-                        let (mut conv_rows, skipped) = extract_conversation_rows(conv, cutoff_ts);
+                        if let Some(ref ident) = conv_ident {
+                            persist_contact_identity(
+                                &store,
+                                ident,
+                                conv.name.as_deref(),
+                                conv.display_name.as_deref(),
+                            )
+                            .await;
+                        }
+                        for p in &conv.participant {
+                            if p.user_jid.is_empty() {
+                                continue;
+                            }
+                            let ident = resolve_contact_identity(&store, &p.user_jid, None, None).await;
+                            persist_contact_identity(&store, &ident, None, None).await;
+                        }
+                        let (mut conv_rows, skipped, contacts) =
+                            extract_conversation_rows_with_contacts(conv, &chat_jid, cutoff_ts);
+                        for hint in contacts {
+                            if hint.raw_jid.is_empty() || hint.raw_jid == "me" {
+                                continue;
+                            }
+                            let ident = resolve_contact_identity(&store, &hint.raw_jid, None, None).await;
+                            persist_contact_identity(
+                                &store,
+                                &ident,
+                                None,
+                                hint.push_name.as_deref(),
+                            )
+                            .await;
+                        }
                         rows.append(&mut conv_rows);
                         skipped_old += skipped;
                     }
@@ -3023,47 +3217,89 @@ async fn handle_event(
 // Inbound content extraction
 // ---------------------------------------------------------------------------
 
+struct HistoryContactHint {
+    raw_jid: String,
+    push_name: Option<String>,
+}
+
 /// Extract `(chat_jid, sender_jid, message_id, content_kind, body_text, timestamp)` rows
 /// from a `wa::Conversation` filtered by `cutoff_ts`.
+#[allow(dead_code)]
 fn extract_conversation_rows(
     conv: &wa::Conversation,
     cutoff_ts: i64,
 ) -> (Vec<(String, String, String, String, Option<String>, i64)>, usize) {
+    let chat_jid = conv.id.clone();
+    let (rows, skipped, _) =
+        extract_conversation_rows_with_contacts(conv, &chat_jid, cutoff_ts);
+    (rows, skipped)
+}
+
+/// Like `extract_conversation_rows`, but also harvests sender push names so the
+/// contacts directory can be populated during history sync.
+fn extract_conversation_rows_with_contacts(
+    conv: &wa::Conversation,
+    chat_jid: &str,
+    cutoff_ts: i64,
+) -> (
+    Vec<(String, String, String, String, Option<String>, i64)>,
+    usize,
+    Vec<HistoryContactHint>,
+) {
     let mut rows = Vec::new();
     let mut skipped_old = 0usize;
-    let chat_jid = conv.id.clone();
+    let mut contacts = Vec::new();
+    let conv_fallback_ts = conv
+        .conversation_timestamp
+        .or(conv.last_msg_timestamp)
+        .unwrap_or(0) as i64;
     for hist_msg in &conv.messages {
         let Some(info) = hist_msg.message.as_option() else {
             continue;
         };
-        let msg_ts = info.message_timestamp.unwrap_or(0) as i64;
+        let raw_ts = info.message_timestamp.unwrap_or(0) as i64;
+        let msg_ts = if raw_ts > 0 { raw_ts } else { conv_fallback_ts };
         if cutoff_ts > 0 && msg_ts < cutoff_ts {
             skipped_old += 1;
             continue;
         }
-        let Some(ref msg_id) = info.key.id else {
+        let Some(key) = info.key.as_option() else {
             continue;
         };
-        let sender_jid = info
-            .key
+        let Some(ref msg_id) = key.id else {
+            continue;
+        };
+        let from_me = key.from_me.unwrap_or(false);
+        let sender_jid = key
             .participant
             .clone()
             .or_else(|| info.participant.clone())
             .or_else(|| {
-                if info.key.from_me.unwrap_or(false) {
+                if from_me {
                     Some("me".to_string())
                 } else {
-                    info.key.remote_jid.clone()
+                    key.remote_jid.clone().or_else(|| Some(chat_jid.to_string()))
                 }
             })
-            .unwrap_or_else(|| chat_jid.clone());
+            .unwrap_or_else(|| chat_jid.to_string());
         let Some(wa_msg) = info.message.as_option() else {
             continue;
         };
         let inner = unwrap_to_inner(wa_msg);
         let (kind, body) = extract_history_message_summary(inner);
+        if !from_me && sender_jid != "me" {
+            let push_name = info
+                .push_name
+                .clone()
+                .or_else(|| info.verified_biz_name.clone())
+                .filter(|s| !s.is_empty());
+            contacts.push(HistoryContactHint {
+                raw_jid: sender_jid.clone(),
+                push_name,
+            });
+        }
         rows.push((
-            chat_jid.clone(),
+            chat_jid.to_string(),
             sender_jid,
             msg_id.clone(),
             kind.to_string(),
@@ -3071,7 +3307,7 @@ fn extract_conversation_rows(
             msg_ts,
         ));
     }
-    (rows, skipped_old)
+    (rows, skipped_old, contacts)
 }
 
 /// Extract a compact `(content_kind, body_text)` summary for HistorySync messages.
@@ -3676,6 +3912,125 @@ async fn resolve_alternate_chat_jid(chat_jid: &str, store: &Store) -> Option<Str
 fn bare_lid_user(jid_str: &str) -> &str {
     let user_part = jid_str.split('@').next().unwrap_or(jid_str);
     user_part.split(':').next().unwrap_or(user_part)
+}
+
+/// Canonical contact identity resolved from a JID plus optional PN/LID hints.
+#[derive(Debug, Clone)]
+struct ContactIdentity {
+    jid: String,
+    lid: Option<String>,
+    phone: Option<String>,
+}
+
+fn parse_jid_parts(raw: &str) -> (String, Option<&str>) {
+    if let Some((user, server)) = raw.split_once('@') {
+        let bare = user.split(':').next().unwrap_or(user);
+        (bare.to_string(), Some(server))
+    } else {
+        let bare = raw.split(':').next().unwrap_or(raw);
+        (bare.to_string(), None)
+    }
+}
+
+fn is_phone_server(server: &str) -> bool {
+    server == "s.whatsapp.net" || server == "c.us"
+}
+
+/// Resolve a contact identity, preferring a phone-number JID as the canonical key
+/// while retaining both the LID and phone parts whenever available.
+async fn resolve_contact_identity(
+    store: &Store,
+    raw: &str,
+    pn_hint: Option<&str>,
+    lid_hint: Option<&str>,
+) -> ContactIdentity {
+    let (raw_user, raw_server) = parse_jid_parts(raw);
+    let mut phone: Option<String> = None;
+    let mut lid: Option<String> = None;
+
+    match raw_server {
+        Some(server) if is_phone_server(server) => {
+            if !raw_user.is_empty() {
+                phone = Some(raw_user.clone());
+            }
+        }
+        Some("lid") => {
+            if !raw_user.is_empty() {
+                lid = Some(raw_user.clone());
+            }
+        }
+        None => {
+            if !raw_user.is_empty() && raw_user.chars().all(|c| c.is_ascii_digit()) {
+                phone = Some(raw_user.clone());
+            }
+        }
+        _ => {}
+    }
+
+    if let Some(hint) = pn_hint {
+        let (user, server) = parse_jid_parts(hint);
+        if !user.is_empty() && server.map(is_phone_server).unwrap_or(true) {
+            phone.get_or_insert(user);
+        }
+    }
+    if let Some(hint) = lid_hint {
+        let (user, server) = parse_jid_parts(hint);
+        if !user.is_empty() && server != Some("s.whatsapp.net") && server != Some("c.us") {
+            lid.get_or_insert(user);
+        }
+    }
+
+    if phone.is_none() {
+        if let Some(ref l) = lid {
+            if let Ok(Some(entry)) = store.get_lid_mapping(l).await {
+                if !entry.phone_number.is_empty() {
+                    phone = Some(entry.phone_number);
+                }
+            }
+        }
+    }
+    if lid.is_none() {
+        if let Some(ref p) = phone {
+            if let Ok(Some(entry)) = store.get_pn_mapping(p).await {
+                if !entry.lid.is_empty() {
+                    lid = Some(entry.lid);
+                }
+            }
+        }
+    }
+
+    let jid = if let Some(ref p) = phone {
+        format!("{p}@s.whatsapp.net")
+    } else if let Some(ref l) = lid {
+        format!("{l}@lid")
+    } else {
+        raw.to_string()
+    };
+    ContactIdentity { jid, lid, phone }
+}
+
+async fn persist_contact_identity(
+    store: &Store,
+    ident: &ContactIdentity,
+    name: Option<&str>,
+    push_name: Option<&str>,
+) {
+    if ident.jid.is_empty()
+        || ident.jid.ends_with("@g.us")
+        || ident.jid.ends_with("@broadcast")
+        || ident.jid.ends_with("@newsletter")
+    {
+        return;
+    }
+    let _ = store
+        .upsert_contact_full(
+            &ident.jid,
+            ident.lid.as_deref(),
+            ident.phone.as_deref(),
+            name,
+            push_name,
+        )
+        .await;
 }
 
 /// Resolve a chat JID from @lid to @s.whatsapp.net using the LID mapping table.
@@ -4455,5 +4810,60 @@ mod tests {
         let path2 = std::path::Path::new("report.pdf");
         let safe2 = path2.file_name().and_then(|n| n.to_str()).unwrap_or("file");
         assert_eq!(safe2, "report.pdf");
+    }
+
+    #[test]
+    fn test_extract_conversation_rows_and_contacts() {
+        use waproto::protobuf::MessageField;
+
+        let chat = "5511999999999@s.whatsapp.net";
+        let mut key = wa::MessageKey::default();
+        key.id = Some("HIST-1".into());
+        key.remote_jid = Some(chat.into());
+        key.from_me = Some(false);
+
+        let mut body = wa::Message::default();
+        body.conversation = Some("hello history".into());
+
+        let mut info = wa::WebMessageInfo::default();
+        info.key = MessageField::some(key);
+        info.message = MessageField::some(body);
+        info.message_timestamp = Some(1_700_000_100);
+        info.push_name = Some("João".into());
+
+        let mut hist_msg = wa::HistorySyncMsg::default();
+        hist_msg.message = MessageField::some(info);
+
+        let mut conv = wa::Conversation::default();
+        conv.id = chat.into();
+        conv.conversation_timestamp = Some(1_700_000_100);
+        conv.messages = vec![hist_msg];
+
+        let (rows, skipped, contacts) =
+            extract_conversation_rows_with_contacts(&conv, chat, 1_700_000_000);
+        assert_eq!(skipped, 0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, chat);
+        assert_eq!(rows[0].2, "HIST-1");
+        assert_eq!(rows[0].4.as_deref(), Some("hello history"));
+        assert_eq!(contacts.len(), 1);
+        assert_eq!(contacts[0].raw_jid, chat);
+        assert_eq!(contacts[0].push_name.as_deref(), Some("João"));
+
+        let (rows, skipped, _) =
+            extract_conversation_rows_with_contacts(&conv, chat, 1_700_000_200);
+        assert!(rows.is_empty());
+        assert_eq!(skipped, 1);
+
+        // Missing message_timestamp falls back to the conversation timestamp.
+        let mut fallback = conv.clone();
+        if let Some(info) = fallback.messages[0].message.as_option_mut() {
+            info.message_timestamp = None;
+        }
+        let (rows, skipped, _) =
+            extract_conversation_rows_with_contacts(&fallback, chat, 1_700_000_000);
+        assert_eq!(skipped, 0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].5, 1_700_000_100);
     }
 }
