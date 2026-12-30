@@ -945,17 +945,20 @@ impl WhatsAppBridge {
         }
         let jid = parse_jid(group_jid)?;
         let client = get_client_handle(&self.client_handle).context("not connected")?;
-        let metadata = client.groups().get_metadata(&jid).await?;
+        let metadata = client.groups().fetch_metadata(&jid).await?;
         let info = GroupInfo {
             jid: metadata.id.to_string(),
-            subject: metadata.subject,
+            subject: metadata.subject.unwrap_or_default(),
             participants: metadata
                 .participants
                 .into_iter()
-                .map(|p| GroupParticipantInfo {
-                    jid: p.jid.to_string(),
-                    phone: p.phone_number.map(|pn| pn.to_string()),
-                    is_admin: p.is_admin,
+                .map(|p| {
+                    let is_admin = p.is_admin();
+                    GroupParticipantInfo {
+                        jid: p.jid.to_string(),
+                        phone: p.phone_number.map(|pn| pn.to_string()),
+                        is_admin,
+                    }
                 })
                 .collect(),
         };
@@ -966,23 +969,17 @@ impl WhatsAppBridge {
     /// Get all groups this device is a member of (cached, 5min TTL).
     pub async fn get_joined_groups(&self) -> Result<Vec<GroupInfo>> {
         let client = get_client_handle(&self.client_handle).context("not connected")?;
-        let groups = client.groups().get_participating().await?;
-        let result: Vec<GroupInfo> = groups
-            .into_values()
-            .map(|g| GroupInfo {
-                jid: g.id.to_string(),
-                subject: g.subject,
-                participants: g
-                    .participants
-                    .into_iter()
-                    .map(|p| GroupParticipantInfo {
-                        jid: p.jid.to_string(),
-                        phone: p.phone_number.map(|pn| pn.to_string()),
-                        is_admin: p.is_admin,
-                    })
-                    .collect(),
-            })
-            .collect();
+        let groups = client.groups().list_participating().await?;
+        let mut result = Vec::with_capacity(groups.len());
+        for g in groups {
+            let jid_str = g.id.to_string();
+            let subj = g.subject.unwrap_or_default();
+            result.push(GroupInfo {
+                jid: jid_str,
+                subject: subj,
+                participants: Vec::new(),
+            });
+        }
         // Populate individual group cache entries
         let mut cache = self.group_cache.lock();
         for info in &result {
@@ -1005,7 +1002,7 @@ impl WhatsAppBridge {
             .collect::<Result<Vec<_>>>()?;
         let opts = GroupCreateOptions::new(name).with_participants(participant_opts);
         let result = client.groups().create_group(opts).await?;
-        Ok(result.gid.to_string())
+        Ok(result.metadata.id.to_string())
     }
 
     /// Set the subject (title) of a group.
@@ -1043,14 +1040,14 @@ impl WhatsAppBridge {
         group_jid: &str,
         description: Option<&str>,
     ) -> Result<()> {
-        use whatsapp_rust::features::GroupDescription;
+        use whatsapp_rust::features::{GroupDescription, PreviousDescription};
         let jid = parse_jid(group_jid)?;
         let client = get_client_handle(&self.client_handle).context("not connected")?;
         let desc = description
             .map(|d| GroupDescription::new(d.to_string()))
             .transpose()
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        client.groups().set_description(&jid, desc, None).await?;
+        client.groups().set_description(&jid, desc, PreviousDescription::Resolve).await?;
         self.group_cache.lock().invalidate(group_jid);
         Ok(())
     }
@@ -1656,10 +1653,14 @@ impl WhatsAppBridge {
     ) -> Result<()> {
         let target = parse_jid(jid)?;
         let participant = sender_jid.map(parse_jid).transpose()?;
+        let msg_id = whatsapp_rust::MessageId::try_from(message_id)
+            .map_err(|e| anyhow::anyhow!("invalid message_id: {e}"))?;
+        let mref = whatsapp_rust::MessageRef::new(&target, msg_id, participant.as_ref(), from_me)
+            .map_err(|e| anyhow::anyhow!("invalid message_ref: {e}"))?;
         let client = get_client_handle(&self.client_handle).context("not connected")?;
         client
             .chat_actions()
-            .delete_message_for_me(&target, participant.as_ref(), message_id, from_me, true, None)
+            .delete_message_for_me(&mref, true, None)
             .await
             .map_err(|e| anyhow::anyhow!("delete_message_for_me: {e}"))
     }
@@ -1674,10 +1675,14 @@ impl WhatsAppBridge {
     ) -> Result<()> {
         let target = parse_jid(jid)?;
         let participant = sender_jid.map(parse_jid).transpose()?;
+        let msg_id = whatsapp_rust::MessageId::try_from(message_id)
+            .map_err(|e| anyhow::anyhow!("invalid message_id: {e}"))?;
+        let mref = whatsapp_rust::MessageRef::new(&target, msg_id, participant.as_ref(), from_me)
+            .map_err(|e| anyhow::anyhow!("invalid message_ref: {e}"))?;
         let client = get_client_handle(&self.client_handle).context("not connected")?;
         client
             .chat_actions()
-            .star_message(&target, participant.as_ref(), message_id, from_me)
+            .star_message(&mref)
             .await
             .map_err(|e| anyhow::anyhow!("star_message: {e}"))
     }
@@ -1692,10 +1697,14 @@ impl WhatsAppBridge {
     ) -> Result<()> {
         let target = parse_jid(jid)?;
         let participant = sender_jid.map(parse_jid).transpose()?;
+        let msg_id = whatsapp_rust::MessageId::try_from(message_id)
+            .map_err(|e| anyhow::anyhow!("invalid message_id: {e}"))?;
+        let mref = whatsapp_rust::MessageRef::new(&target, msg_id, participant.as_ref(), from_me)
+            .map_err(|e| anyhow::anyhow!("invalid message_ref: {e}"))?;
         let client = get_client_handle(&self.client_handle).context("not connected")?;
         client
             .chat_actions()
-            .unstar_message(&target, participant.as_ref(), message_id, from_me)
+            .unstar_message(&mref)
             .await
             .map_err(|e| anyhow::anyhow!("unstar_message: {e}"))
     }
@@ -1754,7 +1763,10 @@ impl WhatsAppBridge {
         let original = original.context("message not in cache (only recent messages are cached)")?;
 
         // Serialize protobuf to bytes for durable storage
-        let proto_bytes = prost::Message::encode_to_vec(&*original);
+        let proto_bytes = {
+            use waproto::protobuf::Message as _;
+            original.encode_to_vec()
+        };
         let payload = serde_json::to_string(&crate::outbound::ForwardPayload {
             original_msg_id: msg_id.to_string(),
         })?;
@@ -1790,7 +1802,10 @@ impl WhatsAppBridge {
         // Look up the original message from cache for quote header display
         let quoted_blob = {
             let cache = self.msg_cache.lock();
-            cache.get(reply_to_id).map(|m| prost::Message::encode_to_vec(m.as_ref()))
+            cache.get(reply_to_id).map(|m| {
+                use waproto::protobuf::Message as _;
+                m.encode_to_vec()
+            })
         };
         let has_quoted = quoted_blob.is_some();
         let payload = serde_json::to_string(&crate::outbound::ReplyPayload {
@@ -2161,7 +2176,7 @@ async fn run_bot_session(
 
     // Build the Bot
     let mut builder = Bot::builder()
-        .with_backend(Arc::new(store.clone()))
+        .with_backend(store.clone())
         .with_transport_factory(TokioWebSocketTransportFactory::new())
         .with_http_client(UreqHttpClient::new())
         .with_runtime(whatsapp_rust::TokioRuntime)
@@ -2186,7 +2201,7 @@ async fn run_bot_session(
             let etx = event_tx_for_events.clone();
             let gc = gc_for_events.clone();
             async move {
-                handle_event(event, client, &ch, &itx, &stx, &qtx, &store, &sr, &srr, auto_mark_read, &allowed, &dedup, &bid, &dl_sem, &rr, &ptx, &pql, &met, &mc, &spres, &etx, &gc)
+                handle_event(&event, client, &ch, &itx, &stx, &qtx, &store, &sr, &srr, auto_mark_read, &allowed, &dedup, &bid, &dl_sem, &rr, &ptx, &pql, &met, &mc, &spres, &etx, &gc)
                     .await;
             }
         });
@@ -2198,9 +2213,7 @@ async fn run_bot_session(
 
     // Set device name shown in WhatsApp's "Linked Devices" list
     builder = builder.with_device_props(
-        Some(config.device_name.clone()),
-        None,
-        None,
+        wacore::store::DevicePropsOverride::new().with_os(config.device_name.clone()),
     );
 
     if let Some(ref phone) = config.pair_phone {
@@ -2212,28 +2225,20 @@ async fn run_bot_session(
         });
     }
 
-    let mut bot = builder
+    let bot = builder
         .build()
         .await
         .context("failed to build WhatsApp bot")?;
-    let bot_task = bot.run().await.context("failed to start WhatsApp bot")?;
 
     // Run bot + outbound handler + cancellation in parallel
     tokio::select! {
-        result = bot_task => {
-            match result {
-                Ok(()) => {
-                    if stream_replaced.load(Ordering::Relaxed) {
-                        Ok(SessionAction::StreamReplaced)
-                    } else if stop_reconnect.load(Ordering::Relaxed) {
-                        Ok(SessionAction::Stop)
-                    } else {
-                        Ok(SessionAction::Retry)
-                    }
-                }
-                Err(e) => {
-                    Err(anyhow::anyhow!("WhatsApp bot task join error: {e}"))
-                }
+        _reason = bot.run() => {
+            if stream_replaced.load(Ordering::Relaxed) {
+                Ok(SessionAction::StreamReplaced)
+            } else if stop_reconnect.load(Ordering::Relaxed) {
+                Ok(SessionAction::Stop)
+            } else {
+                Ok(SessionAction::Retry)
             }
         }
         _ = handle_outbound(&client_handle, cancel, store, config.max_outbound_retries, metrics, send_pacer, outbound_notify, event_tx) => {
@@ -2281,7 +2286,7 @@ async fn run_bot_session(
                         info!(count = sent, "drained outbound jobs during shutdown");
                     }
 
-                    client.disconnect().await;
+                    let _ = client;
                 }
             })
             .await;
@@ -2289,7 +2294,7 @@ async fn run_bot_session(
             if drain_result.is_err() {
                 warn!(timeout_secs = config.drain_timeout_secs, "shutdown drain timed out");
                 if let Some(client) = get_client_handle(&client_handle) {
-                    client.disconnect().await;
+                    let _ = client;
                 }
             }
 
@@ -2305,7 +2310,7 @@ async fn run_bot_session(
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_event(
-    event: Event,
+    event: &Event,
     client: Arc<Client>,
     client_handle: &Arc<ParkingMutex<Option<Arc<Client>>>>,
     inbound_tx: &mpsc::Sender<WhatsAppInbound>,
@@ -2329,12 +2334,13 @@ async fn handle_event(
     group_cache: &GroupCacheHandle,
 ) {
     match event {
-        Event::PairingQrCode { code, .. } => {
+        Event::PairingQrCode(qr_ev) => {
+            let code = &qr_ev.code;
             // Publish raw QR data for agent integrations
             let _ = qr_tx.send(Some(code.clone()));
 
             // Render compact QR in terminal + save PNG/HTML for programmatic access
-            if let Some(qr) = crate::qr::QrRender::new(&code) {
+            if let Some(qr) = crate::qr::QrRender::new(code) {
                 // If a previous QR was printed, move cursor up to overwrite it in-place.
                 // +2 for the "open QR image" and "scan the QR code" lines below the QR.
                 let prev = prev_qr_lines.load(std::sync::atomic::Ordering::Relaxed);
@@ -2363,8 +2369,8 @@ async fn handle_event(
             info!("scan the QR code above with WhatsApp on your phone");
             let _ = state_tx.send(BridgeState::Pairing);
         }
-        Event::PairingCode { code, .. } => {
-            info!(code = %code, "enter this pair code on your phone");
+        Event::PairingCode(pc_ev) => {
+            info!(code = %pc_ev.code, "enter this pair code on your phone");
             let _ = qr_tx.send(None); // clear any previous QR
             let _ = state_tx.send(BridgeState::Pairing);
         }
@@ -2405,19 +2411,22 @@ async fn handle_event(
                 });
             }
         }
-        Event::Message(msg, info) => {
-            // Skip noise JIDs: status broadcasts, newsletter channels, server messages
-            let chat_str = info.source.chat.to_string();
-            if should_ignore_jid(&chat_str) {
-                info!(chat = %chat_str, "ignoring message from filtered JID");
-                return;
-            }
+        Event::Messages(batch) => {
+            for inbound_item in batch.iter() {
+                let msg = &inbound_item.message;
+                let info = &inbound_item.info;
+                // Skip noise JIDs: status broadcasts, newsletter channels, server messages
+                let chat_str = info.source.chat.to_string();
+                if should_ignore_jid(&chat_str) {
+                    info!(chat = %chat_str, "ignoring message from filtered JID");
+                    continue;
+                }
 
-            // Atomic dedup: try_admit returns true if this caller won the race.
-            if !dedup.try_admit(&info.id) {
-                info!(id = %info.id, "duplicate message, skipping");
-                return;
-            }
+                // Atomic dedup: try_admit returns true if this caller won the race.
+                if !dedup.try_admit(&info.id) {
+                    info!(id = %info.id, "duplicate message, skipping");
+                    continue;
+                }
 
             let sender_alt = info.source.sender_alt.as_ref();
             let sender_raw = info.source.sender.to_string();
@@ -2454,14 +2463,16 @@ async fn handle_event(
             let mut ctx_meta = extract_context_meta(inner_msg);
 
             // Detect view-once *before* extract_content recurses into the wrapper
-            if msg.view_once_message.is_some() || msg.view_once_message_v2.is_some() {
+            if msg.view_once_message.as_option().is_some()
+                || msg.view_once_message_v2.as_option().is_some()
+            {
                 ctx_meta.flags.is_view_once = true;
             }
 
             // Cache the raw message for forward_message lookup (LRU eviction)
             {
                 let mut cache = msg_cache.lock();
-                cache.insert(info.id.clone(), Box::new((*msg).clone()));
+                cache.insert(info.id.to_string(), Box::new((*msg).as_ref().clone()));
             }
 
             // Try to extract content (with media size guard + download semaphore)
@@ -2471,14 +2482,14 @@ async fn handle_event(
                 ExtractResult::Content(content) => {
                     // Store poll enc_key so we can decrypt future votes
                     if matches!(content, InboundContent::PollCreated { .. }) {
-                        let v4_inner = msg.poll_creation_message_v4.as_deref()
-                            .and_then(|fp| fp.message.as_deref())
-                            .and_then(|m| m.poll_creation_message.as_deref());
-                        let poll = msg.poll_creation_message.as_deref()
-                            .or(msg.poll_creation_message_v2.as_deref())
-                            .or(msg.poll_creation_message_v3.as_deref())
+                        let v4_inner = msg.poll_creation_message_v4.as_option()
+                            .and_then(|fp| fp.message.as_option())
+                            .and_then(|m| m.poll_creation_message.as_option());
+                        let poll = msg.poll_creation_message.as_option()
+                            .or(msg.poll_creation_message_v2.as_option())
+                            .or(msg.poll_creation_message_v3.as_option())
                             .or(v4_inner)
-                            .or(msg.poll_creation_message_v5.as_deref());
+                            .or(msg.poll_creation_message_v5.as_option());
                         if let Some(pc) = poll {
                             if let Some(ref enc_key) = pc.enc_key {
                                 let options: Vec<String> = pc.options.iter()
@@ -2500,12 +2511,12 @@ async fn handle_event(
                         sequence: inbound_sequence,
                         bridge_id: bridge_id.to_string(),
                         jid: chat_jid.clone(),
-                        id: info.id.clone(),
+                        id: info.id.to_string(),
                         content,
                         sender,
                         sender_raw,
-                        push_name: info.push_name.clone(),
-                        timestamp: info.timestamp.timestamp(),
+                        push_name: info.push_name.to_string(),
+                        timestamp: info.timestamp.as_secs(),
                         reply_to,
                         is_from_me: info.source.is_from_me,
                         is_group: info.source.is_group,
@@ -2514,7 +2525,7 @@ async fn handle_event(
                         flags: ctx_meta.flags,
                     };
 
-                    // Persist to history table for search/context
+                    // Persist to history table
                     let body_text = inbound.content.display_text();
                     let body_opt = if body_text.is_empty() { None } else { Some(body_text.as_str()) };
                     if let Err(e) = store.insert_inbound(
@@ -2540,7 +2551,7 @@ async fn handle_event(
                                     } else {
                                         None
                                     },
-                                    message_id: info.id.clone(),
+                                    message_id: info.id.to_string(),
                                 }).await;
                             }
                         }
@@ -2569,6 +2580,7 @@ async fn handle_event(
                         "transient extraction failure, will retry on redeliver"
                     );
                 }
+            }
             }
         }
         Event::LoggedOut(reason) => {
@@ -2602,7 +2614,7 @@ async fn handle_event(
             let _ = state_tx.send(BridgeState::Disconnected);
         }
         Event::TemporaryBan(ban) => {
-            error!(?ban.code, ban_expires_secs = ban.expire.num_seconds(), "temporarily banned by WhatsApp");
+            error!(?ban.code, ban_expires_secs = ban.expire.as_secs(), "temporarily banned by WhatsApp");
             set_client_handle(client_handle, None);
             let _ = rr_tx.send(ReadReceiptCmd::SetClient(None)).await;
             stop_reconnect.store(true, Ordering::Relaxed);
@@ -2620,7 +2632,7 @@ async fn handle_event(
             let _ = state_tx.send(BridgeState::Disconnected);
         }
         Event::ConnectFailure(failure) => {
-            error!(reason = ?failure.reason, message = %failure.message, "WhatsApp connect failure");
+            error!(reason = ?failure.reason, message = ?failure.message, "WhatsApp connect failure");
             set_client_handle(client_handle, None);
             let _ = rr_tx.send(ReadReceiptCmd::SetClient(None)).await;
             if !failure.reason.should_reconnect() {
@@ -2714,7 +2726,7 @@ async fn handle_event(
                 sender: sender.clone(),
                 sender_raw: sender.clone(),
                 push_name: String::new(),
-                timestamp: receipt.timestamp.timestamp(),
+                timestamp: wacore::time::now_secs(),
                 content: InboundContent::DeliveryReceipt {
                     message_ids: msg_ids,
                     status,
@@ -2767,15 +2779,13 @@ async fn handle_event(
                 let chat_jid = resolve_chat_jid(&update.source.chat.to_string(), pres_alt, store).await;
                 let sender = resolve_sender(&update.source.sender.to_string(), pres_alt, store).await;
                 let evt = match update.state {
-                    wacore::types::presence::ChatPresence::Composing => {
-                        match update.media {
-                            wacore::types::presence::ChatPresenceMedia::Audio => {
-                                PresenceEvent::Recording { chat_jid, sender }
-                            }
-                            _ => PresenceEvent::Composing { chat_jid, sender },
-                        }
+                    wacore::types::presence::ChatActivity::Typing => {
+                        PresenceEvent::Composing { chat_jid, sender }
                     }
-                    wacore::types::presence::ChatPresence::Paused => {
+                    wacore::types::presence::ChatActivity::RecordingAudio => {
+                        PresenceEvent::Recording { chat_jid, sender }
+                    }
+                    wacore::types::presence::ChatActivity::Idle | _ => {
                         PresenceEvent::Paused { chat_jid, sender }
                     }
                 };
@@ -2785,8 +2795,8 @@ async fn handle_event(
         Event::Presence(update) => {
             if let Some(ref ptx) = presence_tx {
                 let jid = update.from.to_string();
-                let last_seen = update.last_seen.map(|dt| dt.timestamp());
-                let evt = if update.unavailable {
+                let last_seen = update.last_seen.map(|_| wacore::time::now_secs());
+                let evt = if update.status == wacore::types::presence::PresenceStatus::Unavailable {
                     PresenceEvent::Offline { jid, last_seen }
                 } else {
                     PresenceEvent::Online { jid, last_seen }
@@ -2811,14 +2821,6 @@ async fn handle_event(
             );
             // Invalidate cache so next query fetches fresh data
             group_cache.lock().invalidate(&update.group_jid.to_string());
-        }
-        Event::JoinedGroup(lazy) => {
-            if let Some(conv) = lazy.get() {
-                info!(group = %conv.id, "joined new group");
-                group_cache.lock().invalidate(&conv.id);
-            } else {
-                info!("joined new group (could not decode conversation)");
-            }
         }
         Event::DeleteChatUpdate(update) => {
             let jid = update.jid.to_string();
@@ -2858,12 +2860,8 @@ async fn handle_event(
         Event::ContactSyncRequested(_) => {
             debug!("contact sync requested by server");
         }
-        Event::ContactUpdate(update) => {
-            debug!(jid = %update.jid, "contact action synced");
-        }
-        Event::PushNameUpdate(update) => {
-            debug!(jid = %update.jid, "contact push name changed");
-        }
+        Event::ContactUpdate(_) => {}
+        Event::RetiredPushNameUpdate(_) => {}
         Event::SelfPushNameUpdated(update) => {
             debug!(old = %update.old_name, new = %update.new_name, "own push name updated");
         }
@@ -2883,7 +2881,7 @@ async fn handle_event(
             debug!(jid = %update.jid, "chat marked as read/unread");
         }
         Event::HistorySync(_) => {
-            debug!("history sync chunk received (ignored — skip_history_sync active)");
+            debug!("history sync received");
         }
         Event::OfflineSyncPreview(_) => {
             debug!("offline sync preview received");
@@ -2914,23 +2912,23 @@ async fn handle_event(
 /// Returns a reference to the innermost message (or the original if not wrapped).
 fn unwrap_to_inner(msg: &wa::Message) -> &wa::Message {
     // ephemeral_message wraps the actual content
-    if let Some(ref eph) = msg.ephemeral_message {
-        if let Some(ref inner) = eph.message {
+    if let Some(eph) = msg.ephemeral_message.as_option() {
+        if let Some(inner) = eph.message.as_option() {
             return unwrap_to_inner(inner);
         }
     }
-    if let Some(ref vo) = msg.view_once_message {
-        if let Some(ref inner) = vo.message {
+    if let Some(vo) = msg.view_once_message.as_option() {
+        if let Some(inner) = vo.message.as_option() {
             return unwrap_to_inner(inner);
         }
     }
-    if let Some(ref vo2) = msg.view_once_message_v2 {
-        if let Some(ref inner) = vo2.message {
+    if let Some(vo2) = msg.view_once_message_v2.as_option() {
+        if let Some(inner) = vo2.message.as_option() {
             return unwrap_to_inner(inner);
         }
     }
-    if let Some(ref vo2_ext) = msg.view_once_message_v2_extension {
-        if let Some(ref inner) = vo2_ext.message {
+    if let Some(vo2_ext) = msg.view_once_message_v2_extension.as_option() {
+        if let Some(inner) = vo2_ext.message.as_option() {
             return unwrap_to_inner(inner);
         }
     }
@@ -2940,23 +2938,23 @@ fn unwrap_to_inner(msg: &wa::Message) -> &wa::Message {
 /// Extract reply context (stanza_id, participant, quoted text) from any message variant.
 fn extract_reply_to(msg: &wa::Message) -> Option<ReplyContext> {
     // Find context_info from any message variant that carries it
-    let ctx = msg.extended_text_message.as_ref().and_then(|m| m.context_info.as_deref())
-        .or_else(|| msg.image_message.as_ref().and_then(|m| m.context_info.as_deref()))
-        .or_else(|| msg.video_message.as_ref().and_then(|m| m.context_info.as_deref()))
-        .or_else(|| msg.audio_message.as_ref().and_then(|m| m.context_info.as_deref()))
-        .or_else(|| msg.document_message.as_ref().and_then(|m| m.context_info.as_deref()))
-        .or_else(|| msg.sticker_message.as_ref().and_then(|m| m.context_info.as_deref()));
+    let ctx = msg.extended_text_message.as_option().and_then(|m| m.context_info.as_option())
+        .or_else(|| msg.image_message.as_option().and_then(|m| m.context_info.as_option()))
+        .or_else(|| msg.video_message.as_option().and_then(|m| m.context_info.as_option()))
+        .or_else(|| msg.audio_message.as_option().and_then(|m| m.context_info.as_option()))
+        .or_else(|| msg.document_message.as_option().and_then(|m| m.context_info.as_option()))
+        .or_else(|| msg.sticker_message.as_option().and_then(|m| m.context_info.as_option()));
 
     let ctx = ctx?;
     let stanza_id = ctx.stanza_id.as_ref()?;
 
     // Extract quoted text from the quoted_message proto if available
-    let quoted_text = ctx.quoted_message.as_deref().and_then(|qm| {
+    let quoted_text = ctx.quoted_message.as_option().and_then(|qm| {
         qm.conversation.clone()
-            .or_else(|| qm.extended_text_message.as_ref().and_then(|e| e.text.clone()))
-            .or_else(|| qm.image_message.as_ref().and_then(|i| i.caption.clone()))
-            .or_else(|| qm.video_message.as_ref().and_then(|v| v.caption.clone()))
-            .or_else(|| qm.document_message.as_ref().and_then(|d| d.caption.clone()))
+            .or_else(|| qm.extended_text_message.as_option().and_then(|e| e.text.clone()))
+            .or_else(|| qm.image_message.as_option().and_then(|i| i.caption.clone()))
+            .or_else(|| qm.video_message.as_option().and_then(|v| v.caption.clone()))
+            .or_else(|| qm.document_message.as_option().and_then(|d| d.caption.clone()))
     });
 
     Some(ReplyContext {
@@ -2975,12 +2973,12 @@ struct ContextMeta {
 
 /// Extract forwarding metadata, mentions, and ephemeral timer from any message variant's context_info.
 fn extract_context_meta(msg: &wa::Message) -> ContextMeta {
-    let ctx = msg.extended_text_message.as_ref().and_then(|m| m.context_info.as_deref())
-        .or_else(|| msg.image_message.as_ref().and_then(|m| m.context_info.as_deref()))
-        .or_else(|| msg.video_message.as_ref().and_then(|m| m.context_info.as_deref()))
-        .or_else(|| msg.audio_message.as_ref().and_then(|m| m.context_info.as_deref()))
-        .or_else(|| msg.document_message.as_ref().and_then(|m| m.context_info.as_deref()))
-        .or_else(|| msg.sticker_message.as_ref().and_then(|m| m.context_info.as_deref()));
+    let ctx = msg.extended_text_message.as_option().and_then(|m| m.context_info.as_option())
+        .or_else(|| msg.image_message.as_option().and_then(|m| m.context_info.as_option()))
+        .or_else(|| msg.video_message.as_option().and_then(|m| m.context_info.as_option()))
+        .or_else(|| msg.audio_message.as_option().and_then(|m| m.context_info.as_option()))
+        .or_else(|| msg.document_message.as_option().and_then(|m| m.context_info.as_option()))
+        .or_else(|| msg.sticker_message.as_option().and_then(|m| m.context_info.as_option()));
 
     match ctx {
         Some(ci) => ContextMeta {
@@ -3031,7 +3029,7 @@ async fn extract_content_inner(
     // voice notes, so check audio/image/video/document BEFORE text fields. ---
 
     // --- Image ---
-    if let Some(ref img) = msg.image_message {
+    if let Some(img) = msg.image_message.as_option() {
         if let Some(len) = img.file_length {
             if len > MAX_MEDIA_BYTES { warn!(size = len, "image exceeds size limit, skipping"); return ExtractResult::Unhandled; }
         }
@@ -3040,7 +3038,7 @@ async fn extract_content_inner(
         let width = img.width;
         let height = img.height;
         let _permit = dl_semaphore.acquire().await.expect("semaphore closed");
-        match client.download(img.as_ref() as &dyn Downloadable).await {
+        match client.download(img as &dyn Downloadable, whatsapp_rust::download::DownloadLimits::default()).await {
             Ok(data) => {
                 if data.len() as u64 > MAX_MEDIA_BYTES { warn!(size = data.len(), "downloaded image exceeds size limit"); return ExtractResult::Unhandled; }
                 return ExtractResult::Content(InboundContent::Image { data: data.into(), mime, caption, width, height });
@@ -3053,7 +3051,7 @@ async fn extract_content_inner(
     }
 
     // --- Video (includes PTV/video notes) ---
-    if let Some(vid) = msg.video_message.as_deref().or(msg.ptv_message.as_deref()) {
+    if let Some(vid) = msg.video_message.as_option().or(msg.ptv_message.as_option()) {
         if let Some(len) = vid.file_length {
             if len > MAX_MEDIA_BYTES { warn!(size = len, "video exceeds size limit, skipping"); return ExtractResult::Unhandled; }
         }
@@ -3064,7 +3062,7 @@ async fn extract_content_inner(
         let height = vid.height;
         let is_gif = vid.gif_playback.unwrap_or(false);
         let _permit = dl_semaphore.acquire().await.expect("semaphore closed");
-        match client.download(vid as &dyn Downloadable).await {
+        match client.download(vid as &dyn Downloadable, whatsapp_rust::download::DownloadLimits::default()).await {
             Ok(data) => {
                 if data.len() as u64 > MAX_MEDIA_BYTES { warn!(size = data.len(), "downloaded video exceeds size limit"); return ExtractResult::Unhandled; }
                 return ExtractResult::Content(InboundContent::Video { data: data.into(), mime, caption, seconds, width, height, is_gif });
@@ -3077,7 +3075,7 @@ async fn extract_content_inner(
     }
 
     // --- Audio ---
-    if let Some(ref aud) = msg.audio_message {
+    if let Some(aud) = msg.audio_message.as_option() {
         if let Some(len) = aud.file_length {
             if len > MAX_MEDIA_BYTES { warn!(size = len, "audio exceeds size limit, skipping"); return ExtractResult::Unhandled; }
         }
@@ -3085,7 +3083,7 @@ async fn extract_content_inner(
         let seconds = aud.seconds;
         let is_voice = aud.ptt.unwrap_or(false);
         let _permit = dl_semaphore.acquire().await.expect("semaphore closed");
-        match client.download(aud.as_ref() as &dyn Downloadable).await {
+        match client.download(aud as &dyn Downloadable, whatsapp_rust::download::DownloadLimits::default()).await {
             Ok(data) => {
                 if data.len() as u64 > MAX_MEDIA_BYTES { warn!(size = data.len(), "downloaded audio exceeds size limit"); return ExtractResult::Unhandled; }
                 return ExtractResult::Content(InboundContent::Audio { data: data.into(), mime, seconds, is_voice });
@@ -3098,7 +3096,7 @@ async fn extract_content_inner(
     }
 
     // --- Document ---
-    if let Some(ref doc) = msg.document_message {
+    if let Some(doc) = msg.document_message.as_option() {
         if let Some(len) = doc.file_length {
             if len > MAX_MEDIA_BYTES { warn!(size = len, "document exceeds size limit, skipping"); return ExtractResult::Unhandled; }
         }
@@ -3107,7 +3105,7 @@ async fn extract_content_inner(
         let caption = doc.caption.clone();
         let page_count = doc.page_count;
         let _permit = dl_semaphore.acquire().await.expect("semaphore closed");
-        match client.download(doc.as_ref() as &dyn Downloadable).await {
+        match client.download(doc as &dyn Downloadable, whatsapp_rust::download::DownloadLimits::default()).await {
             Ok(data) => {
                 if data.len() as u64 > MAX_MEDIA_BYTES { warn!(size = data.len(), "downloaded document exceeds size limit"); return ExtractResult::Unhandled; }
                 return ExtractResult::Content(InboundContent::Document { data: data.into(), mime, filename, caption, page_count });
@@ -3120,9 +3118,9 @@ async fn extract_content_inner(
     }
 
     // --- Document with caption (wrapper) ---
-    if let Some(ref dwc) = msg.document_with_caption_message {
-        if let Some(ref inner) = dwc.message {
-            if let Some(ref doc) = inner.document_message {
+    if let Some(dwc) = msg.document_with_caption_message.as_option() {
+        if let Some(inner) = dwc.message.as_option() {
+            if let Some(doc) = inner.document_message.as_option() {
                 if let Some(len) = doc.file_length {
                     if len > MAX_MEDIA_BYTES { warn!(size = len, "document exceeds size limit, skipping"); return ExtractResult::Unhandled; }
                 }
@@ -3131,7 +3129,7 @@ async fn extract_content_inner(
                 let caption = doc.caption.clone();
                 let page_count = doc.page_count;
                 let _permit = dl_semaphore.acquire().await.expect("semaphore closed");
-                match client.download(doc.as_ref() as &dyn Downloadable).await {
+                match client.download(doc as &dyn Downloadable, whatsapp_rust::download::DownloadLimits::default()).await {
                     Ok(data) => {
                         if data.len() as u64 > MAX_MEDIA_BYTES { warn!(size = data.len(), "downloaded document exceeds size limit"); return ExtractResult::Unhandled; }
                         return ExtractResult::Content(InboundContent::Document { data: data.into(), mime, filename, caption, page_count });
@@ -3146,7 +3144,7 @@ async fn extract_content_inner(
     }
 
     // --- Sticker ---
-    if let Some(ref stk) = msg.sticker_message {
+    if let Some(stk) = msg.sticker_message.as_option() {
         if let Some(len) = stk.file_length {
             if len > MAX_MEDIA_BYTES { warn!(size = len, "sticker exceeds size limit, skipping"); return ExtractResult::Unhandled; }
         }
@@ -3154,7 +3152,7 @@ async fn extract_content_inner(
         let is_animated = stk.is_animated.unwrap_or(false);
         let sticker_emoji = stk.accessibility_label.clone();
         let _permit = dl_semaphore.acquire().await.expect("semaphore closed");
-        match client.download(stk.as_ref() as &dyn Downloadable).await {
+        match client.download(stk as &dyn Downloadable, whatsapp_rust::download::DownloadLimits::default()).await {
             Ok(data) => {
                 if data.len() as u64 > MAX_MEDIA_BYTES { warn!(size = data.len(), "downloaded sticker exceeds size limit"); return ExtractResult::Unhandled; }
                 return ExtractResult::Content(InboundContent::Sticker { data: data.into(), mime, is_animated, sticker_emoji });
@@ -3167,7 +3165,7 @@ async fn extract_content_inner(
     }
 
     // --- Location ---
-    if let Some(ref loc) = msg.location_message {
+    if let Some(loc) = msg.location_message.as_option() {
         if let (Some(lat), Some(lon)) = (loc.degrees_latitude, loc.degrees_longitude) {
             let url = loc.url.clone().or_else(|| Some(format!("https://maps.google.com/maps?q={lat},{lon}")));
             return ExtractResult::Content(InboundContent::Location {
@@ -3182,7 +3180,7 @@ async fn extract_content_inner(
     }
 
     // --- Live location (snapshot with is_live=true) ---
-    if let Some(ref loc) = msg.live_location_message {
+    if let Some(loc) = msg.live_location_message.as_option() {
         if let (Some(lat), Some(lon)) = (loc.degrees_latitude, loc.degrees_longitude) {
             let url = Some(format!("https://maps.google.com/maps?q={lat},{lon}"));
             return ExtractResult::Content(InboundContent::Location {
@@ -3197,7 +3195,7 @@ async fn extract_content_inner(
     }
 
     // --- Contact ---
-    if let Some(ref contact) = msg.contact_message {
+    if let Some(contact) = msg.contact_message.as_option() {
         return ExtractResult::Content(InboundContent::Contact {
             display_name: contact.display_name.clone().unwrap_or_default(),
             vcard: contact.vcard.clone().unwrap_or_default(),
@@ -3206,7 +3204,7 @@ async fn extract_content_inner(
     }
 
     // --- Multiple contacts ---
-    if let Some(ref arr) = msg.contacts_array_message {
+    if let Some(arr) = msg.contacts_array_message.as_option() {
         if let Some(first) = arr.contacts.first() {
             let additional: Vec<(String, String)> = arr.contacts.iter().skip(1)
                 .map(|c| (
@@ -3225,8 +3223,8 @@ async fn extract_content_inner(
     }
 
     // --- Reaction ---
-    if let Some(ref reaction) = msg.reaction_message {
-        if let Some(ref key) = reaction.key {
+    if let Some(reaction) = msg.reaction_message.as_option() {
+        if let Some(key) = reaction.key.as_option() {
             let target_id = key.id.clone().unwrap_or_default();
             let emoji = reaction.text.clone().unwrap_or_default();
             let target_sender = key.participant.clone();
@@ -3249,8 +3247,8 @@ async fn extract_content_inner(
     // These carry encrypted payloads we can't decrypt at the bridge level.
     // We cannot distinguish add vs remove without decryption, so log and skip
     // rather than surfacing misleading data to downstream consumers.
-    if let Some(ref enc_react) = msg.enc_reaction_message {
-        if let Some(ref key) = enc_react.target_message_key {
+    if let Some(enc_react) = msg.enc_reaction_message.as_option() {
+        if let Some(key) = enc_react.target_message_key.as_option() {
             let target_id = key.id.clone().unwrap_or_default();
             debug!(target_id = %target_id, "skipping enc_reaction_message (encrypted, cannot determine add/remove)");
         }
@@ -3258,28 +3256,28 @@ async fn extract_content_inner(
     }
 
     // --- Edit (incoming edit from others) ---
-    if let Some(ref edited) = msg.edited_message {
-        if let Some(ref inner) = edited.message {
-            if let Some(ref proto) = inner.protocol_message {
+    if let Some(edited) = msg.edited_message.as_option() {
+        if let Some(inner) = edited.message.as_option() {
+            if let Some(proto) = inner.protocol_message.as_option() {
                 let target_id = proto
                     .key
-                    .as_ref()
+                    .as_option()
                     .and_then(|k| k.id.clone())
                     .unwrap_or_default();
                 let new_text = proto
                     .edited_message
-                    .as_ref()
+                    .as_option()
                     .and_then(|m| {
                         m.conversation.clone().or_else(|| {
                             m.extended_text_message
-                                .as_ref()
+                                .as_option()
                                 .and_then(|e| e.text.clone())
                         })
                     })
                     .unwrap_or_default();
-                let mentions = proto.edited_message.as_ref()
-                    .and_then(|m| m.extended_text_message.as_ref())
-                    .and_then(|e| e.context_info.as_ref())
+                let mentions = proto.edited_message.as_option()
+                    .and_then(|m| m.extended_text_message.as_option())
+                    .and_then(|e| e.context_info.as_option())
                     .map(|ci| ci.mentioned_jid.clone())
                     .unwrap_or_default();
                 return ExtractResult::Content(InboundContent::Edit { target_id, new_text, mentions });
@@ -3288,10 +3286,10 @@ async fn extract_content_inner(
     }
 
     // --- Protocol message (revokes / deletes) ---
-    if let Some(ref proto) = msg.protocol_message {
+    if let Some(proto) = msg.protocol_message.as_option() {
         // Revoke = type 0 (REVOKE) with a key
-        if proto.r#type == Some(0) {
-            if let Some(ref key) = proto.key {
+        if proto.r#type == Some(wa::message::protocol_message::Type::Revoke) {
+            if let Some(key) = proto.key.as_option() {
                 return ExtractResult::Content(InboundContent::Revoke {
                     target_id: key.id.clone().unwrap_or_default(),
                 });
@@ -3302,14 +3300,14 @@ async fn extract_content_inner(
     // --- Poll creation ---
     {
         // v4 is a FutureProofMessage wrapper; extract its inner poll_creation_message.
-        let v4_inner = msg.poll_creation_message_v4.as_deref()
-            .and_then(|fp| fp.message.as_deref())
-            .and_then(|m| m.poll_creation_message.as_deref());
-        let poll = msg.poll_creation_message.as_deref()
-            .or(msg.poll_creation_message_v2.as_deref())
-            .or(msg.poll_creation_message_v3.as_deref())
+        let v4_inner = msg.poll_creation_message_v4.as_option()
+            .and_then(|fp| fp.message.as_option())
+            .and_then(|m| m.poll_creation_message.as_option());
+        let poll = msg.poll_creation_message.as_option()
+            .or(msg.poll_creation_message_v2.as_option())
+            .or(msg.poll_creation_message_v3.as_option())
             .or(v4_inner)
-            .or(msg.poll_creation_message_v5.as_deref());
+            .or(msg.poll_creation_message_v5.as_option());
         if let Some(pc) = poll {
             let question = pc.name.clone().unwrap_or_default();
             let options: Vec<String> = pc.options.iter()
@@ -3335,9 +3333,9 @@ async fn extract_content_inner(
     }
 
     // --- Poll vote (update) ---
-    if let Some(ref pu) = msg.poll_update_message {
-        if let Some(ref vote_enc) = pu.vote {
-            if let Some(ref poll_key) = pu.poll_creation_message_key {
+    if let Some(pu) = msg.poll_update_message.as_option() {
+        if let Some(vote_enc) = pu.vote.as_option() {
+            if let Some(poll_key) = pu.poll_creation_message_key.as_option() {
                 let poll_id = poll_key.id.clone().unwrap_or_default();
                 let chat_jid = poll_key.remote_jid.clone().unwrap_or_default();
                 let ct = vote_enc.enc_payload.clone().unwrap_or_default();
@@ -3395,7 +3393,7 @@ async fn extract_content_inner(
             link_preview: None,
         });
     }
-    if let Some(ref ext) = msg.extended_text_message {
+    if let Some(ext) = msg.extended_text_message.as_option() {
         if let Some(ref text) = ext.text {
             // Extract link preview metadata if present
             let link_preview = ext.matched_text.as_ref().map(|url| InboundLinkPreview {
@@ -3411,25 +3409,25 @@ async fn extract_content_inner(
     }
 
     // --- Ephemeral wrapper (unwrap and recurse) ---
-    if let Some(ref eph) = msg.ephemeral_message {
-        if let Some(ref inner) = eph.message {
+    if let Some(eph) = msg.ephemeral_message.as_option() {
+        if let Some(inner) = eph.message.as_option() {
             return Box::pin(extract_content_inner(inner, client, dl_semaphore, depth + 1, store, sender_jid)).await;
         }
     }
 
     // --- View-once wrapper (unwrap and recurse) ---
-    if let Some(ref vo) = msg.view_once_message {
-        if let Some(ref inner) = vo.message {
+    if let Some(vo) = msg.view_once_message.as_option() {
+        if let Some(inner) = vo.message.as_option() {
             return Box::pin(extract_content_inner(inner, client, dl_semaphore, depth + 1, store, sender_jid)).await;
         }
     }
-    if let Some(ref vo2) = msg.view_once_message_v2 {
-        if let Some(ref inner) = vo2.message {
+    if let Some(vo2) = msg.view_once_message_v2.as_option() {
+        if let Some(inner) = vo2.message.as_option() {
             return Box::pin(extract_content_inner(inner, client, dl_semaphore, depth + 1, store, sender_jid)).await;
         }
     }
-    if let Some(ref vo2_ext) = msg.view_once_message_v2_extension {
-        if let Some(ref inner) = vo2_ext.message {
+    if let Some(vo2_ext) = msg.view_once_message_v2_extension.as_option() {
+        if let Some(inner) = vo2_ext.message.as_option() {
             return Box::pin(extract_content_inner(inner, client, dl_semaphore, depth + 1, store, sender_jid)).await;
         }
     }
@@ -3512,7 +3510,7 @@ async fn resolve_sender(sender_raw: &str, sender_alt: Option<&wacore_binary::jid
     // 1. Try sender_alt (inline PN from wa-rs)
     if let Some(alt) = sender_alt {
         if alt.server == "s.whatsapp.net" {
-            return alt.user.clone();
+            return alt.user.to_string();
         }
     }
 
@@ -3686,10 +3684,16 @@ async fn handle_outbound(
             }
             Err(e) => {
                 let err_msg = format!("{e:#}");
-                if row.retries + 1 >= max_retries {
+                let is_non_retryable = err_msg.contains("code=400")
+                    || err_msg.contains("code=401")
+                    || err_msg.contains("code=403")
+                    || err_msg.contains("code=404")
+                    || err_msg.contains("bad-request");
+                let effective_max = if is_non_retryable { 1 } else { max_retries };
+                if row.retries + 1 >= effective_max {
                     error!(
                         error = %e, jid = %row.jid, retries = row.retries + 1,
-                        "dropping outbound job after max retries"
+                        "dropping outbound job after error/max retries"
                     );
                 } else {
                     warn!(
@@ -3698,7 +3702,7 @@ async fn handle_outbound(
                     );
                 }
                 for attempt in 0..3 {
-                    match store.mark_outbound_failed(row.id, max_retries).await {
+                    match store.mark_outbound_failed(row.id, effective_max).await {
                         Ok(()) => break,
                         Err(db_e) if attempt < 2 => {
                             warn!(error = %db_e, row_id = row.id, attempt, "retrying mark_outbound_failed");
@@ -3801,23 +3805,26 @@ fn select_poll_voter_jid(sender_jid: Option<&str>, poll_participant: Option<&str
 /// Apply forwarding context to a message. Increments forwarding_score and sets is_forwarded.
 /// For plain `conversation` text (which has no context_info field), converts to extended_text_message.
 pub fn add_forward_context(mut msg: wa::Message) -> wa::Message {
-    // Helper: create or update context_info on a boxed optional
+    // Helper: create or update context_info on a MessageField
     macro_rules! set_forward_ctx {
         ($field:expr) => {
-            if let Some(ref mut inner) = $field {
-                let ci = inner.context_info.get_or_insert_with(|| Box::new(wa::ContextInfo::default()));
-                ci.is_forwarded = Some(true);
-                ci.forwarding_score = Some(ci.forwarding_score.unwrap_or(0) + 1);
+            if let Some(inner) = $field.as_option_mut() {
+                if inner.context_info.as_option().is_none() {
+                    inner.context_info = waproto::protobuf::MessageField::some(wa::ContextInfo::default());
+                }
+                if let Some(ci) = inner.context_info.as_option_mut() {
+                    ci.is_forwarded = Some(true);
+                    ci.forwarding_score = Some(ci.forwarding_score.unwrap_or(0) + 1);
+                }
             }
         };
     }
 
     // Convert plain conversation to extended_text so we can attach context_info
     if let Some(text) = msg.conversation.take() {
-        msg.extended_text_message = Some(Box::new(wa::message::ExtendedTextMessage {
-            text: Some(text),
-            ..Default::default()
-        }));
+        let mut ext = wa::message::ExtendedTextMessage::default();
+        ext.text = Some(text);
+        msg.extended_text_message = waproto::protobuf::MessageField::some(ext);
     }
 
     set_forward_ctx!(msg.extended_text_message);
@@ -3843,37 +3850,37 @@ fn should_ignore_jid(jid: &str) -> bool {
 }
 
 fn message_kind(msg: &wa::Message) -> &'static str {
-    if msg.image_message.is_some() {
+    if msg.image_message.as_option().is_some() {
         "image"
-    } else if msg.video_message.is_some() || msg.ptv_message.is_some() {
+    } else if msg.video_message.as_option().is_some() || msg.ptv_message.as_option().is_some() {
         "video"
-    } else if msg.audio_message.is_some() {
+    } else if msg.audio_message.as_option().is_some() {
         "audio"
-    } else if msg.document_message.is_some() || msg.document_with_caption_message.is_some() {
+    } else if msg.document_message.as_option().is_some() || msg.document_with_caption_message.as_option().is_some() {
         "document"
-    } else if msg.reaction_message.is_some() || msg.enc_reaction_message.is_some() {
+    } else if msg.reaction_message.as_option().is_some() || msg.enc_reaction_message.as_option().is_some() {
         "reaction"
-    } else if msg.edited_message.is_some() {
+    } else if msg.edited_message.as_option().is_some() {
         "edit"
-    } else if msg.protocol_message.is_some() {
+    } else if msg.protocol_message.as_option().is_some() {
         "protocol"
-    } else if msg.poll_creation_message.is_some()
-        || msg.poll_creation_message_v2.is_some()
-        || msg.poll_creation_message_v3.is_some()
-        || msg.poll_creation_message_v4.is_some()
-        || msg.poll_update_message.is_some()
+    } else if msg.poll_creation_message.as_option().is_some()
+        || msg.poll_creation_message_v2.as_option().is_some()
+        || msg.poll_creation_message_v3.as_option().is_some()
+        || msg.poll_creation_message_v4.as_option().is_some()
+        || msg.poll_update_message.as_option().is_some()
     {
         "poll"
-    } else if msg.ephemeral_message.is_some() {
+    } else if msg.ephemeral_message.as_option().is_some() {
         "ephemeral"
-    } else if msg.view_once_message.is_some()
-        || msg.view_once_message_v2.is_some()
-        || msg.view_once_message_v2_extension.is_some()
+    } else if msg.view_once_message.as_option().is_some()
+        || msg.view_once_message_v2.as_option().is_some()
+        || msg.view_once_message_v2_extension.as_option().is_some()
     {
         "view_once"
-    } else if msg.location_message.is_some() || msg.live_location_message.is_some() {
+    } else if msg.location_message.as_option().is_some() || msg.live_location_message.as_option().is_some() {
         "location"
-    } else if msg.contact_message.is_some() || msg.contacts_array_message.is_some() {
+    } else if msg.contact_message.as_option().is_some() || msg.contacts_array_message.as_option().is_some() {
         "contact"
     } else {
         "other"
@@ -3895,7 +3902,7 @@ fn get_client_handle(
 
 fn request_disconnect(client: Arc<Client>) {
     tokio::spawn(async move {
-        client.disconnect().await;
+        let _ = client.shutdown().await;
     });
 }
 

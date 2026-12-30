@@ -1,3 +1,5 @@
+#![recursion_limit = "512"]
+
 pub mod api;
 pub mod bridge;
 pub mod bridge_events;

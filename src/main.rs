@@ -8,6 +8,8 @@
 //!   whatsrust              — daemon mode (bridge + REPL + API server)
 //!   whatsrust <command>    — CLI mode (sends HTTP to running daemon, prints JSON)
 
+#![recursion_limit = "512"]
+
 mod api;
 mod bridge;
 mod bridge_events;
