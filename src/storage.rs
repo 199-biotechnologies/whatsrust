@@ -18,17 +18,38 @@ use parking_lot::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use prost::Message as ProstMessage;
 use rusqlite::{params, Connection, OptionalExtension};
+use tokio_util::bytes::Bytes;
 use wacore::appstate::hash::HashState;
-use wacore::appstate::processor::AppStateMutationMAC;
+use wacore::appstate::processor::{AppStateIndexMac, AppStateMutationMAC, AppStateValueMac};
 use wacore::libsignal::protocol::{KeyPair, PrivateKey, PublicKey};
 use wacore::store::device::DEVICE_PROPS;
-use wacore::store::error::{db_err, Result, StoreError};
+use wacore::store::error::{Result, StoreError};
 use wacore::store::traits::*;
 use wacore::store::Device;
+use wacore::types::byte_roles::{
+    AdvSecretKey, AppStateKeyData, AppStateKeyFingerprint, AppStateKeyId, EdgeRoutingInfo,
+    IdentityKeyBytes, NctSalt, SignedPreKeySignature, TcToken,
+};
+use wacore::types::labels::LabelCommit;
 use wacore_binary::jid::Jid;
+use waproto::protobuf::Message as WaprotoMessage;
 use waproto::whatsapp as wa;
+
+#[inline]
+fn db_err<E: std::error::Error + Send + Sync + 'static>(err: E) -> StoreError {
+    StoreError::Database(Box::new(err))
+}
+
+#[inline]
+fn db_msg(msg: impl Into<String>) -> StoreError {
+    StoreError::Database(Box::new(std::io::Error::other(msg.into())))
+}
+
+#[inline]
+fn ser_msg(msg: impl Into<String>) -> StoreError {
+    StoreError::Validation(msg.into())
+}
 
 // ---------------------------------------------------------------------------
 // Schema — 15 tables, no device_id column (single-device design)
@@ -210,6 +231,17 @@ CREATE INDEX IF NOT EXISTS idx_outbound_status ON outbound_queue(status, retry_a
 CREATE INDEX IF NOT EXISTS idx_outbound_wa_id ON outbound_queue(wa_message_id);
 CREATE INDEX IF NOT EXISTS idx_inbound_chat_ts ON inbound_messages(chat_jid, timestamp);
 CREATE INDEX IF NOT EXISTS idx_inbound_msg_id ON inbound_messages(message_id);
+
+-- Message secrets (v0.9.0 MsgSecretStore)
+CREATE TABLE IF NOT EXISTS msg_secrets (
+    chat TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    msg_id TEXT NOT NULL,
+    secret BLOB NOT NULL,
+    expires_at INTEGER NOT NULL DEFAULT 0,
+    message_ts INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (chat, sender, msg_id)
+);
 ";
 
 const CURRENT_SCHEMA_VERSION: i64 = 7;
@@ -219,12 +251,12 @@ fn secure_backup_permissions(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let meta = std::fs::metadata(path)
-        .map_err(|e| StoreError::Database(format!("stat {}: {e}", path.display())))?;
+        .map_err(|e| db_msg(format!("stat {}: {e}", path.display())))?;
     let mut perms = meta.permissions();
     let mode = if meta.is_dir() { 0o700 } else { 0o600 };
     perms.set_mode(mode);
     std::fs::set_permissions(path, perms)
-        .map_err(|e| StoreError::Database(format!("chmod {}: {e}", path.display())))?;
+        .map_err(|e| db_msg(format!("chmod {}: {e}", path.display())))?;
     Ok(())
 }
 
@@ -392,7 +424,7 @@ impl Store {
                 )
                 .map_err(db_err)?;
             u32::try_from(count).map_err(|_| {
-                StoreError::Database(format!("requeue count {count} out of u32 range"))
+                db_msg(format!("requeue count {count} out of u32 range"))
             })
         })
         .await
@@ -688,7 +720,7 @@ impl Store {
     pub fn perform_backup(&self, backup_dir: &Path, max_backups: usize) -> Result<PathBuf> {
         // Ensure backup directory exists
         std::fs::create_dir_all(backup_dir)
-            .map_err(|e| StoreError::Database(format!("create backup dir: {e}")))?;
+            .map_err(|e| db_msg(format!("create backup dir: {e}")))?;
         secure_backup_permissions(backup_dir)?;
 
         // Generate timestamped filename
@@ -743,7 +775,7 @@ impl Store {
         let poll_id = poll_id.to_string();
         let enc_key = enc_key.to_vec();
         let options_json = serde_json::to_string(options).map_err(|e| {
-            StoreError::Serialization(format!("poll options: {e}"))
+            ser_msg(format!("poll options: {e}"))
         })?;
         self.run(move |c| {
             let now = SystemTime::now()
@@ -781,7 +813,7 @@ impl Store {
             match result {
                 Some((enc_key, options_json)) => {
                     let options: Vec<String> = serde_json::from_str(&options_json)
-                        .map_err(|e| StoreError::Serialization(format!("poll options: {e}")))?;
+                        .map_err(|e| ser_msg(format!("poll options: {e}")))?;
                     Ok(Some((enc_key, options)))
                 }
                 None => Ok(None),
@@ -793,7 +825,7 @@ impl Store {
 
 fn run_schema_migrations(conn: &Connection, from_version: i64) -> Result<()> {
     if from_version > CURRENT_SCHEMA_VERSION {
-        return Err(StoreError::Database(format!(
+        return Err(db_msg(format!(
             "database schema version {from_version} is newer than supported {CURRENT_SCHEMA_VERSION}"
         )));
     }
@@ -977,15 +1009,15 @@ fn serialize_keypair(kp: &KeyPair) -> Vec<u8> {
 
 fn deserialize_keypair(bytes: &[u8]) -> Result<KeyPair> {
     if bytes.len() != 64 {
-        return Err(StoreError::Serialization(format!(
+        return Err(ser_msg(format!(
             "keypair: expected 64 bytes, got {}",
             bytes.len()
         )));
     }
     let private = PrivateKey::deserialize(&bytes[..32])
-        .map_err(|e| StoreError::Serialization(e.to_string()))?;
+        .map_err(|e| ser_msg(e.to_string()))?;
     let public = PublicKey::from_djb_public_key_bytes(&bytes[32..])
-        .map_err(|e| StoreError::Serialization(e.to_string()))?;
+        .map_err(|e| ser_msg(e.to_string()))?;
     Ok(KeyPair::new(public, private))
 }
 
@@ -1043,18 +1075,18 @@ fn save_device_to_db(conn: &Connection, device: &Device) -> Result<()> {
             identity,
             spk,
             device.signed_pre_key_id as i64,
-            device.signed_pre_key_signature,
-            device.adv_secret_key,
+            device.signed_pre_key_signature.as_slice(),
+            device.adv_secret_key.as_slice(),
             account,
             device.push_name,
             device.app_version_primary as i64,
             device.app_version_secondary as i64,
             device.app_version_tertiary as i64,
             device.app_version_last_fetched_ms,
-            device.edge_routing_info,
-            device.props_hash,
+            device.edge_routing_info.as_ref().map(|e| e.as_slice()),
+            device.props_hash.as_deref(),
             device.next_pre_key_id as i64,
-            device.nct_salt,
+            device.nct_salt.as_ref().map(|n| n.as_slice()),
         ],
     )
     .map_err(db_err)?;
@@ -1124,15 +1156,15 @@ fn load_device_from_db(conn: &Connection) -> Result<Option<Device>> {
         return Ok(None);
     };
 
-    let to_u32 = |v: i64, field: &str| -> Result<u32> {
+            let to_u32 = |v: i64, field: &str| -> Result<u32> {
         u32::try_from(v)
-            .map_err(|_| StoreError::Serialization(format!("{field}: value {v} out of u32 range")))
+            .map_err(|_| ser_msg(format!("{field}: value {v} out of u32 range")))
     };
     let to_fixed = |v: Vec<u8>, field: &str, expected: usize| -> Result<Vec<u8>> {
         if v.len() == expected {
             Ok(v)
         } else {
-            Err(StoreError::Serialization(format!(
+            Err(ser_msg(format!(
                 "{field}: expected {expected} bytes, got {}",
                 v.len()
             )))
@@ -1141,50 +1173,42 @@ fn load_device_from_db(conn: &Connection) -> Result<Option<Device>> {
     let npk_id = to_u32(npk_id_raw, "next_pre_key_id")?;
     let nct = nct_raw;
 
-    Ok(Some(Device {
-        pn: if pn_s.is_empty() {
-            None
-        } else {
-            Jid::from_str(&pn_s).ok()
-        },
-        lid: if lid_s.is_empty() {
-            None
-        } else {
-            Jid::from_str(&lid_s).ok()
-        },
-        registration_id: to_u32(reg_id, "registration_id")?,
-        noise_key: deserialize_keypair(&noise_b)?,
-        identity_key: deserialize_keypair(&ident_b)?,
-        signed_pre_key: deserialize_keypair(&spk_b)?,
-        signed_pre_key_id: to_u32(spk_id, "signed_pre_key_id")?,
-        signed_pre_key_signature: {
-            let bytes = to_fixed(spk_sig, "signed_pre_key_signature", 64)?;
-            let mut fixed = [0u8; 64];
-            fixed.copy_from_slice(&bytes);
-            fixed
-        },
-        adv_secret_key: {
-            let bytes = to_fixed(adv, "adv_secret_key", 32)?;
-            let mut fixed = [0u8; 32];
-            fixed.copy_from_slice(&bytes);
-            fixed
-        },
-        account: account_b
-            .map(|b| wa::AdvSignedDeviceIdentity::decode(b.as_slice()))
-            .transpose()
-            .map_err(|e| StoreError::Serialization(e.to_string()))?,
-        push_name,
-        app_version_primary: to_u32(v1, "app_version_primary")?,
-        app_version_secondary: to_u32(v2, "app_version_secondary")?,
-        app_version_tertiary: to_u32(v3, "app_version_tertiary")?,
-        app_version_last_fetched_ms: v_ts,
-        device_props: DEVICE_PROPS.clone(),
-        edge_routing_info: eri,
-        props_hash: ph,
-        next_pre_key_id: npk_id,
-        nct_salt: nct,
-        nct_salt_sync_seen: false,
-    }))
+    let mut dev = Device::new();
+    dev.pn = if pn_s.is_empty() { None } else { Jid::from_str(&pn_s).ok() };
+    dev.lid = if lid_s.is_empty() { None } else { Jid::from_str(&lid_s).ok() };
+    dev.registration_id = to_u32(reg_id, "registration_id")?;
+    dev.noise_key = deserialize_keypair(&noise_b)?;
+    dev.identity_key = deserialize_keypair(&ident_b)?;
+    dev.signed_pre_key = deserialize_keypair(&spk_b)?;
+    dev.signed_pre_key_id = to_u32(spk_id, "signed_pre_key_id")?;
+    dev.signed_pre_key_signature = {
+        let bytes = to_fixed(spk_sig, "signed_pre_key_signature", 64)?;
+        let mut fixed = [0u8; 64];
+        fixed.copy_from_slice(&bytes);
+        SignedPreKeySignature::from_bytes(fixed)
+    };
+    dev.adv_secret_key = {
+        let bytes = to_fixed(adv, "adv_secret_key", 32)?;
+        let mut fixed = [0u8; 32];
+        fixed.copy_from_slice(&bytes);
+        AdvSecretKey::from_bytes(fixed)
+    };
+    dev.account = account_b
+        .map(|b| wa::ADVSignedDeviceIdentity::decode(&mut b.as_slice()).map(Arc::new))
+        .transpose()
+        .map_err(|e| ser_msg(e.to_string()))?;
+    dev.push_name = push_name;
+    dev.app_version_primary = to_u32(v1, "app_version_primary")?;
+    dev.app_version_secondary = to_u32(v2, "app_version_secondary")?;
+    dev.app_version_tertiary = to_u32(v3, "app_version_tertiary")?;
+    dev.app_version_last_fetched_ms = v_ts;
+    dev.device_props = Arc::new(DEVICE_PROPS.clone());
+    dev.edge_routing_info = eri.map(EdgeRoutingInfo::from_vec);
+    dev.props_hash = ph;
+    dev.next_pre_key_id = npk_id;
+    dev.nct_salt = nct.map(NctSalt::from_vec);
+    dev.nct_salt_sync_seen = false;
+    Ok(Some(dev))
 }
 
 // ===========================================================================
@@ -1193,13 +1217,14 @@ fn load_device_from_db(conn: &Connection) -> Result<Option<Device>> {
 
 #[async_trait]
 impl SignalStore for Store {
-    async fn put_identity(&self, address: &str, key: [u8; 32]) -> Result<()> {
+    async fn put_identity(&self, address: &str, key: IdentityKeyBytes) -> Result<()> {
         let addr = address.to_owned();
+        let key_bytes = key.as_bytes().to_vec();
         self.run(move |c| {
             c.execute(
                 "INSERT INTO identities (address, key) VALUES (?1, ?2)
                  ON CONFLICT(address) DO UPDATE SET key = excluded.key",
-                params![addr, key.as_slice()],
+                params![addr, key_bytes],
             )
             .map_err(db_err)?;
             Ok(())
@@ -1207,16 +1232,27 @@ impl SignalStore for Store {
         .await
     }
 
-    async fn load_identity(&self, address: &str) -> Result<Option<Vec<u8>>> {
+    async fn load_identity(&self, address: &str) -> Result<Option<IdentityKeyBytes>> {
         let addr = address.to_owned();
         self.run(move |c| {
-            c.query_row(
-                "SELECT key FROM identities WHERE address = ?1",
-                params![addr],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_err)
+            let opt: Option<Vec<u8>> = c
+                .query_row(
+                    "SELECT key FROM identities WHERE address = ?1",
+                    params![addr],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            match opt {
+                Some(b) => {
+                    let fixed: [u8; 32] = b
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| ser_msg(format!("identity key: expected 32 bytes, got {}", b.len())))?;
+                    Ok(Some(IdentityKeyBytes::from_bytes(fixed)))
+                }
+                None => Ok(None),
+            }
         })
         .await
     }
@@ -1231,16 +1267,18 @@ impl SignalStore for Store {
         .await
     }
 
-    async fn get_session(&self, address: &str) -> Result<Option<Vec<u8>>> {
+    async fn get_session(&self, address: &str) -> Result<Option<Bytes>> {
         let addr = address.to_owned();
         self.run(move |c| {
-            c.query_row(
-                "SELECT record FROM sessions WHERE address = ?1",
-                params![addr],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_err)
+            let opt: Option<Vec<u8>> = c
+                .query_row(
+                    "SELECT record FROM sessions WHERE address = ?1",
+                    params![addr],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            Ok(opt.map(Bytes::from))
         })
         .await
     }
@@ -1270,13 +1308,14 @@ impl SignalStore for Store {
         .await
     }
 
-    async fn store_prekey(&self, id: u32, record: &[u8], uploaded: bool) -> Result<()> {
+    async fn store_prekey(&self, id: u32, record: &[u8], uploaded: PreKeyUploadState) -> Result<()> {
         let data = record.to_vec();
+        let up = uploaded.is_uploaded();
         self.run(move |c| {
             c.execute(
                 "INSERT INTO prekeys (id, key, uploaded) VALUES (?1, ?2, ?3)
                  ON CONFLICT(id) DO UPDATE SET key = excluded.key, uploaded = excluded.uploaded",
-                params![id, data, uploaded],
+                params![id, data, up],
             )
             .map_err(db_err)?;
             Ok(())
@@ -1284,15 +1323,30 @@ impl SignalStore for Store {
         .await
     }
 
-    async fn load_prekey(&self, id: u32) -> Result<Option<Vec<u8>>> {
+    async fn load_prekey(&self, id: u32) -> Result<Option<Bytes>> {
         self.run(move |c| {
-            c.query_row(
-                "SELECT key FROM prekeys WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_err)
+            let opt: Option<Vec<u8>> = c
+                .query_row(
+                    "SELECT key FROM prekeys WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            Ok(opt.map(Bytes::from))
+        })
+        .await
+    }
+
+    async fn mark_prekeys_uploaded(&self, ids: &[u32]) -> Result<()> {
+        let ids_owned = ids.to_vec();
+        self.run(move |c| {
+            let tx = c.unchecked_transaction().map_err(db_err)?;
+            for id in ids_owned {
+                tx.execute("UPDATE prekeys SET uploaded = 1 WHERE id = ?1", params![id])
+                    .map_err(db_err)?;
+            }
+            tx.commit().map_err(db_err)
         })
         .await
     }
@@ -1419,28 +1473,33 @@ impl SignalStore for Store {
 
 #[async_trait]
 impl AppSyncStore for Store {
-    async fn get_sync_key(&self, key_id: &[u8]) -> Result<Option<AppStateSyncKey>> {
-        let kid = key_id.to_vec();
+    async fn get_sync_key(&self, key_id: &AppStateKeyId) -> Result<Option<AppStateSyncKey>> {
+        let kid = key_id.as_slice().to_vec();
         self.run(move |c| {
-            c.query_row(
-                "SELECT key_data, fingerprint, timestamp FROM app_state_keys WHERE key_id = ?1",
-                params![kid],
-                |row| {
-                    Ok(AppStateSyncKey {
-                        key_data: row.get(0)?,
-                        fingerprint: row.get(1)?,
-                        timestamp: row.get(2)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(db_err)
+            let opt: Option<(Vec<u8>, Vec<u8>, i64)> = c
+                .query_row(
+                    "SELECT key_data, fingerprint, timestamp FROM app_state_keys WHERE key_id = ?1",
+                    params![kid],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(db_err)?;
+            match opt {
+                Some((kd, fp, ts)) => Ok(Some(AppStateSyncKey {
+                    key_data: AppStateKeyData::from_vec(kd),
+                    fingerprint: AppStateKeyFingerprint::from_vec(fp),
+                    timestamp: ts,
+                })),
+                None => Ok(None),
+            }
         })
         .await
     }
 
-    async fn set_sync_key(&self, key_id: &[u8], key: AppStateSyncKey) -> Result<()> {
-        let kid = key_id.to_vec();
+    async fn set_sync_key(&self, key_id: &AppStateKeyId, key: AppStateSyncKey) -> Result<()> {
+        let kid = key_id.as_slice().to_vec();
+        let kd = key.key_data.as_slice().to_vec();
+        let fp = key.fingerprint.as_slice().to_vec();
         self.run(move |c| {
             c.execute(
                 "INSERT INTO app_state_keys (key_id, key_data, fingerprint, timestamp)
@@ -1448,7 +1507,7 @@ impl AppSyncStore for Store {
                  ON CONFLICT(key_id) DO UPDATE SET
                     key_data=excluded.key_data, fingerprint=excluded.fingerprint,
                     timestamp=excluded.timestamp",
-                params![kid, key.key_data, key.fingerprint, key.timestamp],
+                params![kid, kd, fp, key.timestamp],
             )
             .map_err(db_err)?;
             Ok(())
@@ -1456,7 +1515,7 @@ impl AppSyncStore for Store {
         .await
     }
 
-    async fn get_version(&self, name: &str) -> Result<HashState> {
+    async fn get_version(&self, name: &str) -> Result<Option<HashState>> {
         let n = name.to_owned();
         self.run(move |c| {
             let opt: Option<Vec<u8>> = c
@@ -1469,8 +1528,9 @@ impl AppSyncStore for Store {
                 .map_err(db_err)?;
             match opt {
                 Some(data) => serde_json::from_slice(&data)
-                    .map_err(|e| StoreError::Serialization(e.to_string())),
-                None => Ok(HashState::default()),
+                    .map(Some)
+                    .map_err(|e| ser_msg(e.to_string())),
+                None => Ok(None),
             }
         })
         .await
@@ -1478,8 +1538,7 @@ impl AppSyncStore for Store {
 
     async fn set_version(&self, name: &str, state: HashState) -> Result<()> {
         let n = name.to_owned();
-        let data =
-            serde_json::to_vec(&state).map_err(|e| StoreError::Serialization(e.to_string()))?;
+        let data = serde_json::to_vec(&state).map_err(|e| ser_msg(e.to_string()))?;
         self.run(move |c| {
             c.execute(
                 "INSERT INTO app_state_versions (name, state_data) VALUES (?1, ?2)
@@ -1487,6 +1546,16 @@ impl AppSyncStore for Store {
                 params![n, data],
             )
             .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn delete_version(&self, name: &str) -> Result<()> {
+        let n = name.to_owned();
+        self.run(move |c| {
+            c.execute("DELETE FROM app_state_versions WHERE name = ?1", params![n])
+                .map_err(db_err)?;
             Ok(())
         })
         .await
@@ -1501,7 +1570,7 @@ impl AppSyncStore for Store {
         let n = name.to_owned();
         let macs: Vec<(Vec<u8>, Vec<u8>)> = mutations
             .iter()
-            .map(|m| (m.index_mac.clone(), m.value_mac.clone()))
+            .map(|m| (m.index_mac.as_slice().to_vec(), m.value_mac.as_slice().to_vec()))
             .collect();
         self.run(move |c| {
             let tx = c.unchecked_transaction().map_err(db_err)?;
@@ -1520,25 +1589,35 @@ impl AppSyncStore for Store {
         .await
     }
 
-    async fn get_mutation_mac(&self, name: &str, index_mac: &[u8]) -> Result<Option<Vec<u8>>> {
+    async fn get_mutation_mac(
+        &self,
+        name: &str,
+        index_mac: &AppStateIndexMac,
+    ) -> Result<Option<AppStateValueMac>> {
         let n = name.to_owned();
-        let im = index_mac.to_vec();
+        let im = index_mac.as_slice().to_vec();
         self.run(move |c| {
-            c.query_row(
-                "SELECT value_mac FROM app_state_mutation_macs
-                 WHERE name = ?1 AND index_mac = ?2",
-                params![n, im],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_err)
+            let opt: Option<Vec<u8>> = c
+                .query_row(
+                    "SELECT value_mac FROM app_state_mutation_macs
+                     WHERE name = ?1 AND index_mac = ?2",
+                    params![n, im],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            Ok(opt.map(AppStateValueMac::from_vec))
         })
         .await
     }
 
-    async fn delete_mutation_macs(&self, name: &str, index_macs: &[Vec<u8>]) -> Result<()> {
+    async fn delete_mutation_macs(
+        &self,
+        name: &str,
+        index_macs: &[AppStateIndexMac],
+    ) -> Result<()> {
         let n = name.to_owned();
-        let macs = index_macs.to_vec();
+        let macs: Vec<Vec<u8>> = index_macs.iter().map(|m| m.as_slice().to_vec()).collect();
         self.run(move |c| {
             let tx = c.unchecked_transaction().map_err(db_err)?;
             for mac in &macs {
@@ -1553,15 +1632,120 @@ impl AppSyncStore for Store {
         .await
     }
 
-    async fn get_latest_sync_key_id(&self) -> Result<Option<Vec<u8>>> {
-        self.run(|c| {
-            c.query_row(
-                "SELECT key_id FROM app_state_keys ORDER BY rowid DESC LIMIT 1",
-                [],
-                |r| r.get(0),
+    async fn commit_patch(
+        &self,
+        name: &str,
+        state: HashState,
+        removed_index_macs: &[AppStateIndexMac],
+        added: &[AppStateMutationMAC],
+    ) -> Result<()> {
+        let n = name.to_owned();
+        let state_bytes = serde_json::to_vec(&state).map_err(|e| ser_msg(e.to_string()))?;
+        let removed: Vec<Vec<u8>> = removed_index_macs
+            .iter()
+            .map(|m| m.as_slice().to_vec())
+            .collect();
+        let added_owned: Vec<(Vec<u8>, Vec<u8>)> = added
+            .iter()
+            .map(|m| (m.index_mac.as_slice().to_vec(), m.value_mac.as_slice().to_vec()))
+            .collect();
+        let version = state.version as i64;
+        self.run(move |c| {
+            let tx = c.unchecked_transaction().map_err(db_err)?;
+            for mac in &removed {
+                tx.execute(
+                    "DELETE FROM app_state_mutation_macs WHERE name = ?1 AND index_mac = ?2",
+                    params![n, mac],
+                )
+                .map_err(db_err)?;
+            }
+            for (im, vm) in &added_owned {
+                tx.execute(
+                    "INSERT INTO app_state_mutation_macs (name, index_mac, version, value_mac)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(name, index_mac) DO UPDATE SET
+                        version=excluded.version, value_mac=excluded.value_mac",
+                    params![n, im, version, vm],
+                )
+                .map_err(db_err)?;
+            }
+            tx.execute(
+                "INSERT INTO app_state_versions (name, state_data) VALUES (?1, ?2)
+                 ON CONFLICT(name) DO UPDATE SET state_data = excluded.state_data",
+                params![n, state_bytes],
             )
-            .optional()
-            .map_err(db_err)
+            .map_err(db_err)?;
+            tx.commit().map_err(db_err)
+        })
+        .await
+    }
+
+    async fn clear_mutation_macs(&self, name: &str) -> Result<()> {
+        let n = name.to_owned();
+        self.run(move |c| {
+            c.execute(
+                "DELETE FROM app_state_mutation_macs WHERE name = ?1",
+                params![n],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn get_latest_sync_key_id(&self) -> Result<Option<AppStateKeyId>> {
+        self.run(|c| {
+            let opt: Option<Vec<u8>> = c
+                .query_row(
+                    "SELECT key_id FROM app_state_keys ORDER BY rowid DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            Ok(opt.map(AppStateKeyId::from_vec))
+        })
+        .await
+    }
+
+    async fn commit_snapshot_with_labels(
+        &self,
+        name: &str,
+        state: HashState,
+        mutation_macs: &[AppStateMutationMAC],
+        _label_commit: Option<LabelCommit<'_>>,
+    ) -> Result<()> {
+        let n = name.to_owned();
+        let state_bytes = serde_json::to_vec(&state).map_err(|e| ser_msg(e.to_string()))?;
+        let added_owned: Vec<(Vec<u8>, Vec<u8>)> = mutation_macs
+            .iter()
+            .map(|m| (m.index_mac.as_slice().to_vec(), m.value_mac.as_slice().to_vec()))
+            .collect();
+        let version = state.version as i64;
+        self.run(move |c| {
+            let tx = c.unchecked_transaction().map_err(db_err)?;
+            tx.execute(
+                "DELETE FROM app_state_mutation_macs WHERE name = ?1",
+                params![n],
+            )
+            .map_err(db_err)?;
+            for (im, vm) in &added_owned {
+                tx.execute(
+                    "INSERT INTO app_state_mutation_macs (name, index_mac, version, value_mac)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(name, index_mac) DO UPDATE SET
+                        version=excluded.version, value_mac=excluded.value_mac",
+                    params![n, im, version, vm],
+                )
+                .map_err(db_err)?;
+            }
+            tx.execute(
+                "INSERT INTO app_state_versions (name, state_data) VALUES (?1, ?2)
+                 ON CONFLICT(name) DO UPDATE SET state_data = excluded.state_data",
+                params![n, state_bytes],
+            )
+            .map_err(db_err)?;
+            tx.commit().map_err(db_err)
         })
         .await
     }
@@ -1618,6 +1802,31 @@ impl ProtocolStore for Store {
                 params![gj],
             )
             .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn delete_sender_key_device_rows(&self, device_jids: &[&str]) -> Result<()> {
+        let jids: Vec<String> = device_jids.iter().map(|s| s.to_string()).collect();
+        self.run(move |c| {
+            let tx = c.unchecked_transaction().map_err(db_err)?;
+            for dj in &jids {
+                tx.execute(
+                    "DELETE FROM sender_key_devices WHERE device_jid = ?1",
+                    params![dj],
+                )
+                .map_err(db_err)?;
+            }
+            tx.commit().map_err(db_err)
+        })
+        .await
+    }
+
+    async fn clear_all_sender_key_devices(&self) -> Result<()> {
+        self.run(|c| {
+            c.execute("DELETE FROM sender_key_devices", [])
+                .map_err(db_err)?;
             Ok(())
         })
         .await
@@ -1766,8 +1975,10 @@ impl ProtocolStore for Store {
     }
 
     async fn update_device_list(&self, record: DeviceListRecord) -> Result<()> {
+        let user_s = record.user.to_string();
+        let phash_s = record.phash.as_deref().map(str::to_owned);
         let devices_json = serde_json::to_string(&record.devices)
-            .map_err(|e| StoreError::Serialization(e.to_string()))?;
+            .map_err(|e| ser_msg(e.to_string()))?;
         self.run(move |c| {
             c.execute(
                 "INSERT INTO device_registry (user_id, devices_json, timestamp, phash)
@@ -1775,7 +1986,7 @@ impl ProtocolStore for Store {
                  ON CONFLICT(user_id) DO UPDATE SET
                     devices_json=excluded.devices_json, timestamp=excluded.timestamp,
                     phash=excluded.phash",
-                params![record.user, devices_json, record.timestamp, record.phash],
+                params![user_s, devices_json, record.timestamp, phash_s],
             )
             .map_err(db_err)?;
             Ok(())
@@ -1802,16 +2013,27 @@ impl ProtocolStore for Store {
             .optional()
             .map_err(db_err)?
             .map(|(user, dj, ts, ph)| {
-                let devices = serde_json::from_str(&dj)
-                    .map_err(|e| StoreError::Serialization(e.to_string()))?;
+                let devices: Vec<DeviceInfo> = serde_json::from_str(&dj)
+                    .map_err(|e| ser_msg(e.to_string()))?;
                 Ok(DeviceListRecord {
-                    user,
-                    devices,
+                    user: Arc::from(user.as_str()),
+                    devices: devices.into_boxed_slice(),
                     timestamp: ts,
-                    phash: ph,
+                    phash: ph.map(String::into_boxed_str),
+                    raw_id: None,
                 })
             })
             .transpose()
+        })
+        .await
+    }
+
+    async fn delete_devices(&self, user: &str) -> Result<()> {
+        let u = user.to_owned();
+        self.run(move |c| {
+            c.execute("DELETE FROM device_registry WHERE user_id = ?1", params![u])
+                .map_err(db_err)?;
+            Ok(())
         })
         .await
     }
@@ -1872,7 +2094,7 @@ impl ProtocolStore for Store {
                 )
                 .map_err(db_err)?;
             u32::try_from(count)
-                .map_err(|_| StoreError::Database(format!("delete count {count} out of u32 range")))
+                .map_err(|_| db_msg(format!("delete count {count} out of u32 range")))
         })
         .await
     }
@@ -1884,8 +2106,9 @@ impl ProtocolStore for Store {
                 "SELECT token, token_timestamp, sender_timestamp FROM tc_tokens WHERE jid = ?1",
                 params![j],
                 |row| {
+                    let tok_bytes: Vec<u8> = row.get(0)?;
                     Ok(TcTokenEntry {
-                        token: row.get(0)?,
+                        token: TcToken::from_vec(tok_bytes),
                         token_timestamp: row.get(1)?,
                         sender_timestamp: row.get(2)?,
                     })
@@ -1899,7 +2122,9 @@ impl ProtocolStore for Store {
 
     async fn put_tc_token(&self, jid: &str, entry: &TcTokenEntry) -> Result<()> {
         let j = jid.to_owned();
-        let e = entry.clone();
+        let tok = entry.token.as_slice().to_vec();
+        let tts = entry.token_timestamp;
+        let sts = entry.sender_timestamp;
         self.run(move |c| {
             c.execute(
                 "INSERT INTO tc_tokens (jid, token, token_timestamp, sender_timestamp)
@@ -1907,7 +2132,7 @@ impl ProtocolStore for Store {
                  ON CONFLICT(jid) DO UPDATE SET
                     token=excluded.token, token_timestamp=excluded.token_timestamp,
                     sender_timestamp=excluded.sender_timestamp",
-                params![j, e.token, e.token_timestamp, e.sender_timestamp],
+                params![j, tok, tts, sts],
             )
             .map_err(db_err)?;
             Ok(())
@@ -1934,16 +2159,153 @@ impl ProtocolStore for Store {
         .await
     }
 
-    async fn delete_expired_tc_tokens(&self, cutoff_timestamp: i64) -> Result<u32> {
+    async fn delete_expired_tc_tokens(&self, token_cutoff: i64, sender_cutoff: i64) -> Result<u32> {
         self.run(move |c| {
             let count = c
                 .execute(
-                    "DELETE FROM tc_tokens WHERE token_timestamp < ?1",
-                    params![cutoff_timestamp],
+                    "DELETE FROM tc_tokens
+                     WHERE (token_timestamp < ?1 OR length(token) = 0)
+                       AND (sender_timestamp IS NULL OR sender_timestamp < ?2)",
+                    params![token_cutoff, sender_cutoff],
                 )
                 .map_err(db_err)?;
             u32::try_from(count)
-                .map_err(|_| StoreError::Database(format!("delete count {count} out of u32 range")))
+                .map_err(|_| db_msg(format!("delete count {count} out of u32 range")))
+        })
+        .await
+    }
+
+    async fn touch_tc_token_sender_timestamp(&self, jid: &str, sender_timestamp: i64) -> Result<()> {
+        let j = jid.to_owned();
+        self.run(move |c| {
+            c.execute(
+                "INSERT INTO tc_tokens (jid, token, token_timestamp, sender_timestamp)
+                 VALUES (?1, x'', ?2, ?2)
+                 ON CONFLICT(jid) DO UPDATE SET
+                    sender_timestamp = MAX(COALESCE(sender_timestamp, 0), excluded.sender_timestamp)",
+                params![j, sender_timestamp],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn store_received_tc_token(
+        &self,
+        jid: &str,
+        token: &TcToken,
+        token_timestamp: i64,
+    ) -> Result<()> {
+        let j = jid.to_owned();
+        let tok = token.as_slice().to_vec();
+        self.run(move |c| {
+            c.execute(
+                "INSERT INTO tc_tokens (jid, token, token_timestamp, sender_timestamp)
+                 VALUES (?1, ?2, ?3, NULL)
+                 ON CONFLICT(jid) DO UPDATE SET
+                    token = CASE
+                        WHEN length(tc_tokens.token) = 0 OR excluded.token_timestamp >= tc_tokens.token_timestamp
+                        THEN excluded.token
+                        ELSE tc_tokens.token
+                    END,
+                    token_timestamp = CASE
+                        WHEN length(tc_tokens.token) = 0 OR excluded.token_timestamp >= tc_tokens.token_timestamp
+                        THEN excluded.token_timestamp
+                        ELSE tc_tokens.token_timestamp
+                    END",
+                params![j, tok, token_timestamp],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+}
+
+#[async_trait]
+impl MsgSecretStore for Store {
+    async fn put_msg_secrets(&self, entries: Vec<MsgSecretEntry>) -> Result<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        self.run(move |c| {
+            let tx = c.unchecked_transaction().map_err(db_err)?;
+            let mut count = 0usize;
+            for e in entries {
+                count += tx
+                    .execute(
+                        "INSERT INTO msg_secrets (chat, sender, msg_id, secret, expires_at, message_ts)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                         ON CONFLICT(chat, sender, msg_id) DO UPDATE SET
+                            secret = excluded.secret,
+                            expires_at = CASE
+                                WHEN msg_secrets.expires_at = 0 OR excluded.expires_at = 0 THEN 0
+                                ELSE MAX(msg_secrets.expires_at, excluded.expires_at)
+                            END,
+                            message_ts = CASE
+                                WHEN excluded.message_ts != 0 THEN MAX(msg_secrets.message_ts, excluded.message_ts)
+                                ELSE msg_secrets.message_ts
+                            END",
+                        params![
+                            e.chat.as_ref(),
+                            e.sender.as_ref(),
+                            e.msg_id.as_ref(),
+                            e.secret.as_bytes().as_slice(),
+                            e.expires_at,
+                            e.message_ts
+                        ],
+                    )
+                    .map_err(db_err)?;
+            }
+            tx.commit().map_err(db_err)?;
+            Ok(count)
+        })
+        .await
+    }
+
+    async fn get_stored_msg_secret(
+        &self,
+        chat: &str,
+        sender: &str,
+        msg_id: &str,
+    ) -> Result<Option<StoredMessageSecret>> {
+        let c_s = chat.to_owned();
+        let s_s = sender.to_owned();
+        let m_s = msg_id.to_owned();
+        self.run(move |c| {
+            let opt: Option<(Vec<u8>, i64)> = c
+                .query_row(
+                    "SELECT secret, message_ts FROM msg_secrets WHERE chat = ?1 AND sender = ?2 AND msg_id = ?3",
+                    params![c_s, s_s, m_s],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(db_err)?;
+            match opt {
+                Some((bytes, ts)) => {
+                    let secret = wacore::types::message_secret::MessageSecret::try_from(bytes.as_slice())
+                        .map_err(StoreError::InvalidMessageSecret)?;
+                    Ok(Some(StoredMessageSecret::new(
+                        secret,
+                        if ts == 0 { None } else { Some(ts) },
+                    )))
+                }
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    async fn delete_expired_msg_secrets(&self, cutoff_timestamp: i64) -> Result<u32> {
+        self.run(move |c| {
+            let count = c
+                .execute(
+                    "DELETE FROM msg_secrets WHERE expires_at > 0 AND expires_at <= ?1",
+                    params![cutoff_timestamp],
+                )
+                .map_err(db_err)?;
+            u32::try_from(count).map_err(|_| db_msg(format!("delete count {count} out of u32 range")))
         })
         .await
     }
@@ -2018,6 +2380,44 @@ mod tests {
         let backup_path = store.perform_backup(&backup_dir, 3).unwrap();
 
         assert!(backup_path.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_msg_secret_store_roundtrip() {
+        let root = unique_test_dir("msg-secrets");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::new(&root.join("whatsapp.db")).unwrap();
+
+        let secret = wacore::types::message_secret::MessageSecret::try_from([42u8; 32].as_slice()).unwrap();
+        let entry = MsgSecretEntry {
+            chat: "120363001@g.us".into(),
+            sender: "5511999999999@s.whatsapp.net".into(),
+            msg_id: "3EB0SECRET1".into(),
+            secret,
+            expires_at: 2_000,
+            message_ts: 1_500,
+        };
+
+        let written = store.put_msg_secrets(vec![entry]).await.unwrap();
+        assert_eq!(written, 1);
+
+        let loaded = store
+            .get_stored_msg_secret("120363001@g.us", "5511999999999@s.whatsapp.net", "3EB0SECRET1")
+            .await
+            .unwrap()
+            .expect("secret should exist");
+        assert_eq!(loaded.secret.as_bytes(), &[42u8; 32]);
+        assert_eq!(loaded.message_ts, Some(1_500));
+
+        let deleted = store.delete_expired_msg_secrets(2_000).await.unwrap();
+        assert_eq!(deleted, 1);
+        assert!(store
+            .get_stored_msg_secret("120363001@g.us", "5511999999999@s.whatsapp.net", "3EB0SECRET1")
+            .await
+            .unwrap()
+            .is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }
