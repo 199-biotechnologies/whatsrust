@@ -1356,8 +1356,23 @@ async fn cli_main(args: &[String]) -> Result<()> {
             Ok(())
         }
         "chats" => {
-            let limit = args.get(1).and_then(|v| v.parse::<i64>().ok()).unwrap_or(50);
-            let (status, body) = api::cli_get(port, &format!("/api/chats?limit={limit}")).await?;
+            let mut limit = 50_i64;
+            let mut unread_only = false;
+            for arg in &args[1..] {
+                match arg.as_str() {
+                    "--unread" | "-u" => unread_only = true,
+                    other => {
+                        if let Ok(v) = other.parse::<i64>() {
+                            limit = v;
+                        }
+                    }
+                }
+            }
+            let mut url = format!("/api/chats?limit={limit}");
+            if unread_only {
+                url.push_str("&unread=true");
+            }
+            let (status, body) = api::cli_get(port, &url).await?;
             print_json_result(status, &body)?;
             Ok(())
         }
@@ -1553,7 +1568,7 @@ fn print_cli_help() {
     println!("  whatsrust mcp                          MCP server (JSON-RPC over stdio)");
     println!("  whatsrust history <jid> [limit]        Recent messages for a chat");
     println!("  whatsrust search <query> [jid]         Search message history");
-    println!("  whatsrust chats [limit]                List stored/synced chats");
+    println!("  whatsrust chats [limit] [--unread]     List stored/synced chats (with unread counts)");
     println!("  whatsrust contacts [query]             Search contacts (JID/LID/phone/name)");
     println!();
     println!("ENVIRONMENT:");

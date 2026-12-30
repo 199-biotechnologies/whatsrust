@@ -162,9 +162,10 @@ fn tool_definitions() -> Vec<Value> {
                 "jid":{"type":"string","description":"Limit to specific chat (optional)"},
                 "limit":{"type":"integer"}
             },"required":["q"]})),
-        tool_def("whatsrust_chats", "List synced/stored chats ordered by last interaction",
+        tool_def("whatsrust_chats", "List synced/stored chats ordered by last interaction, including unread counts",
             json!({"type":"object","properties":{
-                "limit":{"type":"integer","description":"Max chats to return (default 50)"}
+                "limit":{"type":"integer","description":"Max chats to return (default 50)"},
+                "unread":{"type":"boolean","description":"Only return chats with unread_count > 0"}
             }})),
         tool_def("whatsrust_contacts", "Search saved contacts by name, phone, LID, or JID",
             json!({"type":"object","properties":{
@@ -287,7 +288,12 @@ fn call_tool(name: &str, args: &Value, port: u16) -> Value {
         }
         "whatsrust_chats" => {
             let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(50);
-            http_get(port, &format!("/api/chats?limit={limit}"))
+            let unread = args.get("unread").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mut url = format!("/api/chats?limit={limit}");
+            if unread {
+                url.push_str("&unread=true");
+            }
+            http_get(port, &url)
         }
         "whatsrust_contacts" => {
             let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(100);

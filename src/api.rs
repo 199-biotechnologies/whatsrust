@@ -957,7 +957,15 @@ pub fn url_decode(input: &str) -> String {
 
 async fn handle_chats(bridge: &WhatsAppBridge, req: &HttpRequest) -> Vec<u8> {
     let limit: i64 = req.query_get("limit").and_then(|v| v.parse().ok()).unwrap_or(50).clamp(1, 500);
-    match bridge.store().list_chats(limit).await {
+    let unread_only = req
+        .query_get("unread")
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+        || req
+            .query_get("unread_only")
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+    match bridge.store().list_chats_filtered(limit, unread_only).await {
         Ok(rows) => {
             let count = rows.len();
             json_ok(json!({"chats": rows, "count": count}))
